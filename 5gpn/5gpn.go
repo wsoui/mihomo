@@ -37,6 +37,7 @@ var (
 const (
 	capabilityCoreKey         = "5gpn-core"
 	capabilityDNSKey          = "5gpn-dns"
+	capabilityNodesKey        = "5gpn-nodes"
 	capabilityInterceptionKey = "5gpn-interception"
 	capabilityBotKey          = "5gpn-bot"
 
@@ -76,6 +77,7 @@ func Start(home string, onFatal func(error)) error {
 	})
 
 	api.Advertise(capabilityCoreKey, api.Feature{Version: 1})
+	api.Advertise(capabilityNodesKey, api.Feature{Version: 1})
 	installed.Store(true)
 	log.Infoln("[5GPN] state directory %s", dir)
 
