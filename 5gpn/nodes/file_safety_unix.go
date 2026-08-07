@@ -19,8 +19,12 @@ func validateDirectoryOwnerAndMode(info os.FileInfo) error {
 	if !ok {
 		return fmt.Errorf("could not inspect config directory ownership")
 	}
-	if int(stat.Uid) != os.Geteuid() {
-		return fmt.Errorf("config directory must be owned by the calling user")
+	uid := os.Geteuid()
+	gid := os.Getegid()
+	ownerMatchesCaller := int(stat.Uid) == uid
+	ownerRootWithCallerGroup := int(stat.Uid) == 0 && int(stat.Gid) == gid && info.Mode().Perm()&0o020 != 0
+	if !ownerMatchesCaller && !ownerRootWithCallerGroup {
+		return fmt.Errorf("config directory must be owned by the calling user or root with the calling group")
 	}
 	if info.Mode().Perm()&0o022 != 0 && info.Mode()&os.ModeSticky == 0 {
 		return fmt.Errorf("writable config directory must have the sticky bit")
