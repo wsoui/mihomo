@@ -24,6 +24,10 @@ var (
 	ErrModuleNotFound = errors.New("5gpn/engine: extension not found")
 	// ErrInvalidRequest wraps a caller-caused failure the API answers 400 for.
 	ErrInvalidRequest = errors.New("5gpn/engine: invalid request")
+	// ErrReviewConflict marks a candidate that no longer matches the review the
+	// operator confirmed. The API answers 409 so clients can preserve entered
+	// settings, fetch a fresh candidate, and require a new confirmation.
+	ErrReviewConflict = errors.New("5gpn/engine: reviewed candidate is stale")
 	// ErrUnprocessable marks a syntactically valid management request whose
 	// complete proposed state cannot run. The API answers it with 422 while it
 	// remains an ErrInvalidRequest for callers that classify engine failures.
@@ -42,6 +46,20 @@ func (e unprocessableRequestError) Unwrap() []error {
 
 func unprocessableRequest(format string, args ...any) error {
 	return unprocessableRequestError{message: fmt.Sprintf(format, args...)}
+}
+
+type reviewConflictError struct{ message string }
+
+func (e reviewConflictError) Error() string {
+	return ErrInvalidRequest.Error() + ": " + e.message
+}
+
+func (e reviewConflictError) Unwrap() []error {
+	return []error{ErrInvalidRequest, ErrReviewConflict}
+}
+
+func reviewConflictf(format string, args ...any) error {
+	return reviewConflictError{message: fmt.Sprintf(format, args...)}
 }
 
 // Revision names the current document.
@@ -87,12 +105,17 @@ func (e *Engine) DetailView(id string) (ModuleDetail, string, error) {
 // ModuleDetail is everything a review has to state before an operator confirms.
 type ModuleDetail struct {
 	ModuleSummary
-	Description string `json:"description,omitempty"`
-	ImportedAt  string `json:"imported_at,omitempty"`
-	SourceURL   string `json:"source_url,omitempty"`
-	// SourceDigest covers the manifest and every fetched script, so a review can
-	// say "this is byte for byte what you approved" without shipping the bytes.
+	Description    string `json:"description,omitempty"`
+	ImportedAt     string `json:"imported_at,omitempty"`
+	SourceURL      string `json:"source_url,omitempty"`
+	ReviewContract int    `json:"review_contract"`
+	// SourceDigest is the digest of the manifest snapshot. Code digests are
+	// reported with Actions; Candidate.Digest is the complete review digest.
 	SourceDigest string `json:"source_digest,omitempty"`
+	// SnapshotDigest covers the complete immutable capability and code shape.
+	// Unlike SourceDigest it includes scripts and normalized declarations, and
+	// unlike the document revision it excludes operator-owned bindings.
+	SnapshotDigest string `json:"snapshot_digest"`
 
 	// Network is the unrestricted grant. It carries no destination list, so
 	// every surface must present it as "any host it can reach" rather than as a
@@ -102,22 +125,9 @@ type ModuleDetail struct {
 	PersistentStorage bool `json:"persistent_storage"`
 
 	Settings     []ModuleSetting  `json:"settings,omitempty"`
-	Actions      []ActionSummary  `json:"actions,omitempty"`
+	Actions      []ActionReview   `json:"actions,omitempty"`
 	RoutingRules RoutingRules     `json:"routing_rules,omitempty"`
 	HostMappings []MappingSummary `json:"upstream_mappings,omitempty"`
-}
-
-// ActionSummary describes one script action without its source.
-type ActionSummary struct {
-	ID       string   `json:"id"`
-	Phase    string   `json:"phase"`
-	Hosts    []string `json:"hosts,omitempty"`
-	Schemes  []string `json:"schemes,omitempty"`
-	Methods  []string `json:"methods,omitempty"`
-	Path     string   `json:"path,omitempty"`
-	Statuses []int    `json:"statuses,omitempty"`
-	// Digest is the identity of the code that will run.
-	Digest string `json:"digest,omitempty"`
 }
 
 // MappingSummary is one upstream mapping, with the form named.
@@ -136,25 +146,16 @@ func detailOf(m Module) ModuleDetail {
 		Description:       m.Description,
 		ImportedAt:        m.ImportedAt,
 		SourceURL:         m.Source.URL,
+		ReviewContract:    ReviewContractVersion,
 		SourceDigest:      m.Source.Digest,
+		SnapshotDigest:    SnapshotDigest(m),
 		Network:           m.Network,
 		PersistentStorage: m.PersistentStorage,
 		Settings:          cloneModuleSettings(m.Settings),
 		RoutingRules:      append(RoutingRules(nil), m.RoutingRules...),
 	}
 	for _, s := range m.Scripts {
-		d.Actions = append(d.Actions, ActionSummary{
-			ID:       s.ID,
-			Phase:    s.Phase,
-			Hosts:    append([]string(nil), s.Match.Hosts...),
-			Schemes:  append([]string(nil), s.Match.Schemes...),
-			Methods:  append([]string(nil), s.Match.Methods...),
-			Path:     s.Match.PathRegex,
-			Statuses: append([]int(nil), s.Match.StatusCodes...),
-			// The digest of the fetched script, not of the body as stored: it is
-			// what the operator approved and what an update check compares.
-			Digest: s.ScriptDigest,
-		})
+		d.Actions = append(d.Actions, actionReviewOf(s))
 	}
 	for _, h := range m.HostMappings {
 		d.HostMappings = append(d.HostMappings, MappingSummary{
@@ -200,7 +201,6 @@ func cloneConfig(c Config) Config {
 	out := c
 	out.runtime = nil
 	out.ExecutionOrder = copyStrings(c.ExecutionOrder)
-	out.Catalogs = append([]CatalogSource(nil), c.Catalogs...)
 	out.Modules = make([]Module, len(c.Modules))
 	for i, m := range c.Modules {
 		m.CaptureHosts = copyStrings(m.CaptureHosts)
@@ -458,7 +458,11 @@ func (e *Engine) validateInstall(m Module) (CommittedConfigView, error) {
 	if err != nil {
 		return CommittedConfigView{}, fmt.Errorf("5gpn/engine: marshal config: %w", err)
 	}
-	if _, err := decodeConfig(raw); err != nil {
+	compiled, err := decodeConfig(raw)
+	if err != nil {
+		return CommittedConfigView{}, err
+	}
+	if err := e.config.validateGuestCode(raw, compiled); err != nil {
 		return CommittedConfigView{}, err
 	}
 	return view, nil

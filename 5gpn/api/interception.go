@@ -1,14 +1,13 @@
 package api
 
 import (
-	"encoding/json"
 	"errors"
+	"strconv"
 	"time"
 
 	"github.com/metacubex/chi"
 	"github.com/metacubex/chi/render"
 	"github.com/metacubex/http"
-	"strconv"
 
 	"github.com/metacubex/mihomo/5gpn/engine"
 	"github.com/metacubex/mihomo/5gpn/state"
@@ -51,13 +50,13 @@ func interceptionRouter() http.Handler {
 	r.Put("/settings", putInterceptionSettings)
 	r.Put("/order", putInterceptionOrder)
 	r.Post("/certificate/retry", postCertificateRetry)
+	r.Post("/location/search", postLocationSearch)
 	r.Post("/review", postReview)
 	r.Post("/extensions", postInstall)
 	r.Get("/logs", getEngineLogs)
 	r.Get("/catalog", getCatalog)
-	r.Put("/catalog/sources", putCatalogSources)
-	r.Post("/catalog/{source}/entries/{entry}/review", postCatalogReview)
-	r.Post("/catalog/{source}/entries/{entry}/update", postCatalogUpdate)
+	r.Post("/catalog/entries/{entry}/review", postCatalogReview)
+	r.Post("/catalog/entries/{entry}/update", postCatalogUpdate)
 	r.Route("/extensions/{id}", func(r chi.Router) {
 		r.Get("/", getExtension)
 		r.Delete("/", deleteExtension)
@@ -69,7 +68,8 @@ func interceptionRouter() http.Handler {
 	return r
 }
 
-// getEngineLogs serves a bounded snapshot of retained engine and extension logs.
+// getEngineLogs serves a bounded cursor page of retained engine and extension
+// logs.
 //
 // The ring records events before anyone opens the page. This authenticated
 // controller read is the only log transport; the engine does not bind a second
@@ -77,6 +77,10 @@ func interceptionRouter() http.Handler {
 //
 // limit defaults to a screenful and is capped at the ring, so a caller cannot
 // ask for more than exists or make the response unbounded.
+//
+// An incremental caller echoes stream_id and sends after as an opaque decimal
+// string. A stale stream or a sequence beyond this generation returns reset
+// with the current tail instead of an empty page that can never advance.
 func getEngineLogs(w http.ResponseWriter, r *http.Request) {
 	e := currentEngine()
 	if e == nil {
@@ -84,21 +88,61 @@ func getEngineLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	query := r.URL.Query()
-	filter := engine.EngineLogFilter{
+	logQuery := engine.EngineLogQuery{
 		Extension: query.Get("extension"),
 		Level:     query.Get("level"),
 		Contains:  query.Get("contains"),
 		Limit:     200,
+		StreamID:  query.Get("stream_id"),
 	}
 	if raw := query.Get("limit"); raw != "" {
-		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
-			filter.Limit = n
+		n, err := strconv.Atoi(raw)
+		if err != nil || n <= 0 {
+			badRequest(w, r, "limit must be a positive integer")
+			return
 		}
+		if n > engine.EngineLogMaxLimit {
+			n = engine.EngineLogMaxLimit
+		}
+		logQuery.Limit = n
 	}
-	render.JSON(w, r, render.M{"logs": e.Logs(filter)})
+	if len(logQuery.StreamID) > 128 {
+		badRequest(w, r, "stream_id is too long")
+		return
+	}
+	if values, present := query["after"]; present {
+		if len(values) != 1 {
+			badRequest(w, r, "after must appear exactly once")
+			return
+		}
+		raw := values[0]
+		after, err := parseEngineLogAfter(raw)
+		if err != nil {
+			badRequest(w, r, "after must be an unsigned integer")
+			return
+		}
+		logQuery.After = &after
+	}
+	render.JSON(w, r, e.Logs(logQuery))
 }
 
-// postReview fetches a candidate and reports what it is, without installing it.
+func parseEngineLogAfter(raw string) (uint64, error) {
+	if raw == "0" {
+		return 0, nil
+	}
+	if raw == "" || raw[0] < '1' || raw[0] > '9' {
+		return 0, errors.New("not canonical decimal")
+	}
+	for index := 1; index < len(raw); index++ {
+		if raw[index] < '0' || raw[index] > '9' {
+			return 0, errors.New("not canonical decimal")
+		}
+	}
+	return strconv.ParseUint(raw, 10, 64)
+}
+
+// postReview fetches an install candidate and reports what it is, without
+// installing it. Installed ids must be reviewed through a Marketplace entry.
 //
 // It takes no revision because it changes nothing. The digest it returns is
 // what the install must quote back, and that is where the concurrency control
@@ -111,14 +155,14 @@ func postReview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body engine.ImportRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<20)).Decode(&body); err != nil {
+	if err := decodeRequestJSON(r, 8<<20, &body); err != nil {
 		badRequest(w, r, "malformed request body: "+err.Error())
 		return
 	}
 	ctx, cancel := contextWithTimeout(r, 2*time.Minute)
 	defer cancel()
 
-	candidate, revision, err := e.FetchView(ctx, body)
+	candidate, revision, err := e.FetchInstallView(ctx, body)
 	if err != nil {
 		writeEngineError(w, r, err, e)
 		return
@@ -127,7 +171,8 @@ func postReview(w http.ResponseWriter, r *http.Request) {
 }
 
 type installRequest struct {
-	Revision string `json:"revision"`
+	Revision       string `json:"revision"`
+	ReviewContract int    `json:"review_contract"`
 	engine.InstallRequest
 }
 
@@ -137,6 +182,9 @@ func postInstall(w http.ResponseWriter, r *http.Request) {
 	var body installRequest
 	e, ok := decodeWrite(w, r, &body)
 	if !ok {
+		return
+	}
+	if !requireReviewContract(w, r, body.ReviewContract, false) {
 		return
 	}
 	ctx, cancel := contextWithTimeout(r, 2*time.Minute)
@@ -232,12 +280,13 @@ func putInterceptionSettings(w http.ResponseWriter, r *http.Request) {
 	respondEngine(w, r, snapshot, revision, err, e)
 }
 
-// getCatalog lists every configured extension source and what it advertises.
+// getCatalog reports the Marketplace and what it advertises.
 //
-// It takes no revision because it changes nothing, and it fetches rather than
-// reading stored state: a catalog is not the gateway's data. `?refresh=1`
-// bypasses the few-minute cache, which is what an operator clicks when a
-// publisher has just released something.
+// There is one, its URL is compiled into the Core, and it is not stored: this
+// route fetches rather than reading gateway state, because a listing is the
+// publisher's data and not ours. It takes no revision because it changes
+// nothing. `?refresh=1` bypasses the few-minute cache, which is what an
+// operator clicks when a publisher has just released something.
 func getCatalog(w http.ResponseWriter, r *http.Request) {
 	e := currentEngine()
 	if e == nil {
@@ -255,24 +304,7 @@ func getCatalog(w http.ResponseWriter, r *http.Request) {
 	render.JSON(w, r, render.M{"catalog": view, "revision": revision})
 }
 
-type catalogSourcesRequest struct {
-	Revision string                 `json:"revision"`
-	Sources  []engine.CatalogSource `json:"sources"`
-}
-
-func (b *catalogSourcesRequest) revision() string { return b.Revision }
-
-func putCatalogSources(w http.ResponseWriter, r *http.Request) {
-	var body catalogSourcesRequest
-	e, ok := decodeWrite(w, r, &body)
-	if !ok {
-		return
-	}
-	snapshot, revision, err := e.SetCatalogSources(body.Revision, body.Sources)
-	respondEngine(w, r, snapshot, revision, err, e)
-}
-
-// postCatalogReview reviews one catalog entry.
+// postCatalogReview reviews one Marketplace entry.
 //
 // It returns exactly what postReview returns, and for the same reason: the
 // install that follows is the same call with the same digest. What this adds is
@@ -289,49 +321,56 @@ func postCatalogReview(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := contextWithTimeout(r, 2*time.Minute)
 	defer cancel()
 
-	source, entry := chi.URLParam(r, "source"), chi.URLParam(r, "entry")
-	candidate, url, revision, err := e.ReviewCatalogEntryView(ctx, source, entry)
+	candidate, url, revision, err := e.ReviewCatalogEntryView(ctx, chi.URLParam(r, "entry"))
 	if err != nil {
 		writeEngineError(w, r, err, e)
 		return
 	}
-	// The URL is returned so the install quotes the same source this review
-	// read, rather than the client reconstructing it from the listing.
+	// The URL is returned as opaque reviewed state. A manifest redirect can make
+	// candidate.detail.source_url different, so the client must quote this value
+	// rather than reconstructing it from either the listing or the candidate.
 	render.JSON(w, r, render.M{"candidate": candidate, "url": url, "revision": revision})
 }
 
 type catalogUpdateRequest struct {
-	Revision string               `json:"revision"`
-	Digest   string               `json:"digest"`
-	Values   engine.SettingValues `json:"values"`
+	Revision       string               `json:"revision"`
+	ReviewContract int                  `json:"review_contract"`
+	Digest         string               `json:"digest"`
+	URL            string               `json:"url"`
+	Values         engine.SettingValues `json:"values"`
 }
 
 func (b *catalogUpdateRequest) revision() string { return b.Revision }
 
-// postCatalogUpdate applies a catalog entry's version to an installed
+// postCatalogUpdate applies a Marketplace entry's version to an installed
 // extension, which moves where that extension's code comes from.
 //
 // Its own route rather than a flag on the ordinary update, because that is a
-// different decision: /extensions/{id}/update re-reads the source the operator
-// already chose, and this one replaces it. Collapsing them would make the
-// redirection a parameter of an operation that otherwise cannot redirect.
+// different decision. Installed-source check/apply primitives are deliberately
+// not controller routes; this reviewed Marketplace selection is the only API
+// path that replaces an installed snapshot. Collapsing the decisions would
+// hide the source redirection inside a generic update operation.
 func postCatalogUpdate(w http.ResponseWriter, r *http.Request) {
 	var body catalogUpdateRequest
 	e, ok := decodeWrite(w, r, &body)
 	if !ok {
 		return
 	}
+	if !requireReviewContract(w, r, body.ReviewContract, false) {
+		return
+	}
 	ctx, cancel := contextWithTimeout(r, 2*time.Minute)
 	defer cancel()
 
 	snapshot, revision, err := e.ApplyCatalogUpdateWithSettings(
-		ctx, body.Revision, chi.URLParam(r, "source"), chi.URLParam(r, "entry"), body.Digest, body.Values)
+		ctx, body.Revision, chi.URLParam(r, "entry"), body.URL, body.Digest, body.Values)
 	respondEngine(w, r, snapshot, revision, err, e)
 }
 
 type orderRequest struct {
-	Revision string   `json:"revision"`
-	Order    []string `json:"order"`
+	Revision       string   `json:"revision"`
+	ReviewContract int      `json:"review_contract"`
+	Order          []string `json:"order"`
 }
 
 func putInterceptionOrder(w http.ResponseWriter, r *http.Request) {
@@ -340,19 +379,26 @@ func putInterceptionOrder(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !requireReviewContract(w, r, body.ReviewContract, false) {
+		return
+	}
 	snapshot, revision, err := e.Reorder(body.Revision, body.Order)
 	respondEngine(w, r, snapshot, revision, err, e)
 }
 
 type enabledRequest struct {
-	Revision string `json:"revision"`
-	Enabled  bool   `json:"enabled"`
+	Revision       string `json:"revision"`
+	ReviewContract int    `json:"review_contract,omitempty"`
+	Enabled        bool   `json:"enabled"`
 }
 
 func putExtensionEnabled(w http.ResponseWriter, r *http.Request) {
 	var body enabledRequest
 	e, ok := decodeWrite(w, r, &body)
 	if !ok {
+		return
+	}
+	if !requireReviewContract(w, r, body.ReviewContract, !body.Enabled) {
 		return
 	}
 	snapshot, revision, err := e.SetEnabled(body.Revision, chi.URLParam(r, "id"), body.Enabled)
@@ -432,7 +478,7 @@ func decodeWrite(w http.ResponseWriter, r *http.Request, into revisioned) (*engi
 		unavailable(w, r, "the interception engine is not installed")
 		return nil, false
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<20)).Decode(into); err != nil {
+	if err := decodeRequestJSON(r, 8<<20, into); err != nil {
 		badRequest(w, r, "malformed request body: "+err.Error())
 		return nil, false
 	}
@@ -441,6 +487,14 @@ func decodeWrite(w http.ResponseWriter, r *http.Request, into revisioned) (*engi
 		return nil, false
 	}
 	return e, true
+}
+
+func requireReviewContract(w http.ResponseWriter, r *http.Request, got int, optional bool) bool {
+	if got == engine.ReviewContractVersion || (optional && got == 0) {
+		return true
+	}
+	badRequest(w, r, "review_contract must be "+strconv.Itoa(engine.ReviewContractVersion)+"; reload the current state and review the action again")
+	return false
 }
 
 // revisioned is every write body, which is every body: there is no unversioned
@@ -473,7 +527,15 @@ func writeEngineError(w http.ResponseWriter, r *http.Request, err error, e *engi
 	case errors.Is(err, state.ErrRevisionConflict):
 		render.Status(r, http.StatusConflict)
 		render.JSON(w, r, render.M{
+			"code":     "revision_conflict",
 			"message":  "the interception document changed since you read it",
+			"revision": e.Revision(),
+		})
+	case errors.Is(err, engine.ErrReviewConflict):
+		render.Status(r, http.StatusConflict)
+		render.JSON(w, r, render.M{
+			"code":     "review_conflict",
+			"message":  err.Error(),
 			"revision": e.Revision(),
 		})
 	case errors.Is(err, engine.ErrCertificateRetryConflict):
@@ -488,6 +550,18 @@ func writeEngineError(w http.ResponseWriter, r *http.Request, err error, e *engi
 	case errors.Is(err, engine.ErrModuleNotFound):
 		render.Status(r, http.StatusNotFound)
 		render.JSON(w, r, render.M{"message": err.Error()})
+	case errors.Is(err, engine.ErrHardIsolationUnavailable):
+		render.Status(r, http.StatusServiceUnavailable)
+		render.JSON(w, r, render.M{
+			"code":    "hard_isolation_unavailable",
+			"message": "extension code isolation is unavailable; no code was validated or executed",
+		})
+	case errors.Is(err, engine.ErrWorkerCapacity):
+		render.Status(r, http.StatusServiceUnavailable)
+		render.JSON(w, r, render.M{
+			"code":    "worker_capacity_busy",
+			"message": "extension worker capacity is busy; retry the operation",
+		})
 	case errors.Is(err, engine.ErrUnprocessable):
 		render.Status(r, http.StatusUnprocessableEntity)
 		render.JSON(w, r, render.M{"message": err.Error()})

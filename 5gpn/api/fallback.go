@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	"github.com/metacubex/chi"
 	"github.com/metacubex/chi/render"
@@ -181,9 +180,7 @@ func persistConfigFile(path string, previous, next []byte, info os.FileInfo) err
 	if err := os.WriteFile(backup, previous, info.Mode().Perm()); err != nil {
 		return err
 	}
-	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
-		_ = os.Chown(backup, int(stat.Uid), int(stat.Gid))
-	}
+	preserveFallbackOwnership(backup, info)
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".config.yaml.5gpn-fallback.*.tmp")
 	if err != nil {
 		return err
@@ -200,9 +197,7 @@ func persistConfigFile(path string, previous, next []byte, info os.FileInfo) err
 	if err := os.Chmod(tmpName, info.Mode().Perm()); err != nil {
 		return err
 	}
-	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
-		_ = os.Chown(tmpName, int(stat.Uid), int(stat.Gid))
-	}
+	preserveFallbackOwnership(tmpName, info)
 	return os.Rename(tmpName, path)
 }
 

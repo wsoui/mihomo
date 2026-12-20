@@ -28,9 +28,10 @@ const (
 // it is off, and those must not be the same thing — one is a gateway to
 // investigate and the other is a gateway working as configured.
 //
-// The first-party catalog is seeded because discovery has to work before an
-// operator knows a URL to type; it is a default they can disable or remove, and
-// it grants nothing on its own.
+// The document carries no discovery state at all. The Marketplace is one index
+// compiled into the Core, not a list the operator assembles, so a fresh gateway
+// has nothing to seed: it reads that index the first time someone opens the
+// Marketplace page, and never before, because nothing else asks for it.
 func DefaultDocument() Config {
 	return Config{
 		Version:        configVersion,
@@ -38,7 +39,6 @@ func DefaultDocument() Config {
 		TLSCert:        interceptCertPath,
 		TLSKey:         interceptKeyPath,
 		MITM:           MITMSettings{Enabled: false, HTTP2: true, HTTP3: false},
-		Catalogs:       defaultCatalogSources(),
 	}
 }
 

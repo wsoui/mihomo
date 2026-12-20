@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	"errors"
 	"strconv"
 	"time"
@@ -17,10 +16,9 @@ import (
 //
 // Field-level endpoints were the previous design -- a route for the policy, one
 // for the upstreams, one for the client subnet -- and they made every
-// cross-cutting edit a sequence of writes with no way to name the sequence. An
-// operator moving a gateway to a new address had to change the address and the
-// upstreams that serve it as two requests, with a window in between where the
-// resolver was configured as neither.
+// cross-cutting edit a sequence of writes with no way to name the sequence.
+// Listen and Gateway remain in the document as installation-owned runtime
+// coordinates; whole-document clients must round-trip them unchanged.
 
 var dnsService struct {
 	svc *dns.Service
@@ -93,7 +91,7 @@ func putDNS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body dnsWriteRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&body); err != nil {
+	if err := decodeRequestJSON(r, 4<<20, &body); err != nil {
 		badRequest(w, r, "malformed request body: "+err.Error())
 		return
 	}

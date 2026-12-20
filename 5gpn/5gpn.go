@@ -20,6 +20,8 @@ import (
 	"github.com/metacubex/mihomo/5gpn/dial"
 	"github.com/metacubex/mihomo/5gpn/dns"
 	"github.com/metacubex/mihomo/5gpn/engine"
+	"github.com/metacubex/mihomo/5gpn/location"
+	"github.com/metacubex/mihomo/5gpn/netguard"
 	"github.com/metacubex/mihomo/5gpn/state"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
@@ -27,11 +29,12 @@ import (
 )
 
 var (
-	stateDir  atomic.Pointer[string]
-	engineRef atomic.Pointer[engine.Engine]
-	dnsRef    atomic.Pointer[dns.Service]
-	botRef    atomic.Pointer[bot.Service]
-	installed atomic.Bool
+	stateDir       atomic.Pointer[string]
+	engineRef      atomic.Pointer[engine.Engine]
+	dnsRef         atomic.Pointer[dns.Service]
+	botRef         atomic.Pointer[bot.Service]
+	certManagerRef atomic.Pointer[certificateManager]
+	installed      atomic.Bool
 )
 
 const (
@@ -41,8 +44,12 @@ const (
 	capabilityNodesKey        = "5gpn-nodes"
 	capabilityInterceptionKey = "5gpn-interception"
 	capabilityBotKey          = "5gpn-bot"
+	capabilityDNSVersion      = 2
 
-	capabilityInterceptionVersion = 3
+	// The interception capability version is the review contract. Keeping one
+	// exported engine constant prevents the advertised API and confirmation
+	// writes from advancing independently.
+	capabilityInterceptionVersion = engine.ReviewContractVersion
 )
 
 // Start prepares the 5gpn subsystems and installs them into the core.
@@ -57,13 +64,24 @@ func Start(home string, onFatal func(error)) error {
 	if onFatal == nil {
 		return errors.New("5gpn: a fatal error handler is required")
 	}
+	if err := configureDeploymentRuntime(); err != nil {
+		return err
+	}
+	// A successful rename followed by a failed directory fsync leaves disk and
+	// the immutable in-memory revision unable to agree on what crash recovery
+	// will retain. That is an unrecoverable monolith invariant, so state reports
+	// it at the same process-owner boundary as a critical listener ending.
+	state.SetCommitAmbiguousHandler(onFatal)
 	dir, err := state.Dir(home)
 	if err != nil {
 		return err
 	}
 	stateDir.Store(&dir)
+	// The upstream tunnel cannot import product subpackages. Publish the one
+	// audited address-scope predicate before any engine egress seam is wired.
+	tunnel.SetExtensionEgressAddressPolicy(netguard.IsPubliclyRoutable)
 
-	// The engine cannot open a socket of its own. Both seams are pointed at
+	// The engine cannot open a socket of its own. Its egress seam is pointed at
 	// mihomo's own inner dialer so an intercepted upstream obeys exactly the
 	// rules an ordinary connection would, and shows up in the same connection
 	// table.
@@ -73,14 +91,12 @@ func Start(home string, onFatal func(error)) error {
 	engine.SetUpstreamDialer(func(ctx context.Context, host string, port int, owner string, ownerOnly bool) (net.Conn, error) {
 		return dial.TCP(ctx, host, port, owner, ownerOnly)
 	})
-	engine.SetUpstreamPacketDialer(func(ctx context.Context, host string, port int, owner string, ownerOnly bool) (net.PacketConn, error) {
-		return dial.UDP(ctx, host, port, owner, ownerOnly)
-	})
-
 	api.Advertise(capabilityCoreKey, api.Feature{Version: 1})
 	api.Advertise(capabilityFallbackKey, api.Feature{Version: 1})
 	api.Advertise(capabilityNodesKey, api.Feature{Version: 1})
-	installed.Store(true)
+	api.SetLocationSearcher(location.New(func(ctx context.Context, host string, port int) (net.Conn, error) {
+		return dial.SystemTCP(ctx, host, port)
+	}))
 	log.Infoln("[5GPN] state directory %s", dir)
 
 	// The resolver comes up here rather than in StartInterception because it is
@@ -93,6 +109,11 @@ func Start(home string, onFatal func(error)) error {
 		return err
 	}
 	dnsRef.Store(svc)
+	// The gateway is installation-owned DNS state. Publish its current startup
+	// projection to the narrow managed-egress guard before any listener opens;
+	// a checked host reconfigure takes effect on the next process start without
+	// rewriting the operator-owned mihomo rule list.
+	tunnel.SetManagedGatewaySource(svc.Resolver().Gateway)
 	tunnel.SetEgressProxyUpdateCallback(func() {
 		svc.Resolver().FlushCache()
 		if e := engineRef.Load(); e != nil {
@@ -101,7 +122,7 @@ func Start(home string, onFatal func(error)) error {
 	})
 	tunnel.SetClientBoundaryUpdateCallback(svc.Resolver().FlushCache)
 	api.SetDNSService(svc)
-	api.Advertise(capabilityDNSKey, api.Feature{Version: 1})
+	api.Advertise(capabilityDNSKey, api.Feature{Version: capabilityDNSVersion})
 
 	// Extension fetches resolve through the gateway's own trust group. Using
 	// the host resolver instead would let the box's /etc/resolv.conf decide
@@ -120,11 +141,37 @@ func Start(home string, onFatal func(error)) error {
 	interceptPath := filepath.Join(dir, "intercept.json")
 	if err := startInterceptionBeforeDNS(
 		func() error { return engine.EnsureDocument(interceptPath) },
-		func() error { return StartInterception(interceptPath, onFatal) },
+		func() error {
+			if err := StartInterception(interceptPath, onFatal); err != nil {
+				return err
+			}
+			if !ContainerMode() {
+				return nil
+			}
+			manager, err := newContainerCertificateManager(onFatal)
+			if err != nil {
+				return err
+			}
+			current := engineRef.Load()
+			if current == nil {
+				_ = manager.Close()
+				return errors.New("5gpn: interception engine disappeared before container certificate manager startup")
+			}
+			certManagerRef.Store(manager)
+			current.SetCertificateRequestReconcileCallback(manager.NotifyIntercept)
+			if err := manager.Start(); err != nil {
+				current.SetCertificateRequestReconcileCallback(nil)
+				certManagerRef.CompareAndSwap(manager, nil)
+				_ = manager.Close()
+				return err
+			}
+			log.Infoln("[5GPN] container certificate manager started")
+			return nil
+		},
 		svc.Listen,
 	); err != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		svc.Shutdown(ctx)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = Shutdown(ctx)
 		cancel()
 		return err
 	}
@@ -135,7 +182,33 @@ func Start(home string, onFatal func(error)) error {
 	if err := startBot(filepath.Join(dir, "bot.json")); err != nil {
 		log.Warnln("[5GPN] Telegram bot not installed: %v", err)
 	}
+	installed.Store(true)
 	return nil
+}
+
+// Shutdown waits for each owned goroutine or child process. It is idempotent:
+// process signals, a fatal event, and a restart request all converge here.
+//
+// The traffic hooks deliberately remain installed until process exit. Shutdown
+// releases owned goroutines and workers without publishing an empty interceptor
+// or policy that could create a fail-open window.
+func Shutdown(ctx context.Context) error {
+	installed.Store(false)
+
+	var shutdownErr error
+	if manager := certManagerRef.Swap(nil); manager != nil {
+		shutdownErr = errors.Join(shutdownErr, manager.Close())
+	}
+	if service := botRef.Swap(nil); service != nil {
+		service.Shutdown()
+	}
+	if service := dnsRef.Swap(nil); service != nil {
+		service.Shutdown(ctx)
+	}
+	if current := engineRef.Swap(nil); current != nil {
+		shutdownErr = errors.Join(shutdownErr, current.Close())
+	}
+	return shutdownErr
 }
 
 // startInterceptionBeforeDNS makes the startup ordering executable rather than
@@ -269,6 +342,14 @@ func StateDir() string {
 	return ""
 }
 
+func advertiseInterceptionCapability(available bool) {
+	if !available {
+		api.Advertise(capabilityInterceptionKey, api.Feature{})
+		return
+	}
+	api.Advertise(capabilityInterceptionKey, api.Feature{Version: capabilityInterceptionVersion})
+}
+
 // StartInterception assembles the plugin engine and installs it as the core's
 // capture stage. Calling it with an empty path, or not calling it at all,
 // leaves the core routing every connection normally.
@@ -284,9 +365,12 @@ func StartInterception(configPath string, onFatal func(error)) error {
 	// the client render a panel over an engine that is not there, which is a
 	// worse failure than an absent panel: the operator would read its emptiness
 	// as "no extensions enabled".
-	api.Advertise(capabilityInterceptionKey, api.Feature{})
+	advertiseInterceptionCapability(false)
 	api.SetInterceptionEngine(nil)
-	engineRef.Store(nil)
+	previousEngine := engineRef.Swap(nil)
+	if previousEngine != nil {
+		_ = previousEngine.Close()
+	}
 	tunnel.SetTrafficPolicy(nil)
 	tunnel.SetInterceptor(nil)
 	dial.SetTrafficPolicy(nil, nil)
@@ -322,7 +406,7 @@ func StartInterception(configPath string, onFatal func(error)) error {
 	tunnel.SetInterceptor(e.Interceptor())
 	engineRef.Store(e)
 	api.SetInterceptionEngine(e)
-	api.Advertise(capabilityInterceptionKey, api.Feature{Version: capabilityInterceptionVersion})
+	advertiseInterceptionCapability(true)
 	if svc := dnsRef.Load(); svc != nil {
 		svc.Resolver().SetCaptureLookup(func(name string) (dns.Capture, bool) {
 			binding, ok := e.CaptureFor(name)
@@ -397,3 +481,12 @@ func Engine() *engine.Engine { return engineRef.Load() }
 // nil. Exported here rather than letting callers reach tunnel directly so the
 // façade stays the single seam.
 func SetInterceptor(i C.Interceptor) { tunnel.SetInterceptor(i) }
+
+// ExtensionWorkerMain enters the hidden one-shot extension worker. The root
+// facade is the only product package main.go imports, preserving the fork's
+// import boundary.
+func ExtensionWorkerMain(args []string) int { return engine.ExtensionWorkerMain(args) }
+
+// ExtensionWorkerCommand returns the exact hidden argv[1] marker. It is a
+// function rather than a duplicated literal so parent and child cannot drift.
+func ExtensionWorkerCommand() string { return engine.ExtensionWorkerCommand }

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/5gpn/dns/ingress"
@@ -17,14 +18,13 @@ import (
 	"github.com/metacubex/tls"
 )
 
-// Document is the whole operator-owned DNS state, in one file with one
-// revision.
+// Document is the whole DNS runtime document, in one file with one revision.
 //
 // It replaces four: policy.json, upstreams.json, ecs.json, and the DNS-shaped
 // half of an environment file that systemd read and the daemon could not write.
-// Splitting them made every cross-cutting edit -- change the gateway address
-// and the upstreams that serve it -- two writes with no way to name the pair,
-// and put the one file the console most needed to fix out of its reach.
+// Policy, upstream, subnet, and tuning changes remain one revision-protected
+// decision. Listen and Gateway are installation-owned projections that a
+// whole-document API client must round-trip unchanged.
 type Document struct {
 	Listen     Listen    `json:"listen"`
 	Gateway    string    `json:"gateway"`
@@ -56,13 +56,77 @@ type Upstreams struct {
 	ECS string `json:"ecs,omitempty"`
 }
 
-// Tuning is the small set of knobs with no correct universal value.
+// Tuning is the small set of knobs with no correct universal value. Zero uses
+// the built-in default; non-zero values are bounded by normalized so a durable
+// write cannot turn the next process start into an allocation or duration
+// failure.
 type Tuning struct {
 	TimeoutMs     int `json:"timeoutMs,omitempty"`
 	TTLMinSeconds int `json:"ttlMinSeconds,omitempty"`
 	TTLMaxSeconds int `json:"ttlMaxSeconds,omitempty"`
 	CacheSize     int `json:"cacheSize,omitempty"`
 	MaxInflight   int `json:"maxInflight,omitempty"`
+}
+
+const (
+	minDocumentTimeout  = 100 * time.Millisecond
+	maxDocumentTimeout  = 30 * time.Second
+	maxDocumentTTLMin   = 24 * time.Hour
+	maxDocumentTTLMax   = 7 * 24 * time.Hour
+	minDocumentCache    = 128
+	maxDocumentCache    = 16384
+	maxDocumentInflight = 4096
+)
+
+// normalized validates operator-supplied values and expands zero to the
+// documented defaults. Negative, nonsensical, and resource-exhausting values
+// are rejected instead of being silently treated as defaults at startup.
+func (t Tuning) normalized() (runtimeTuning, error) {
+	if t.TimeoutMs < 0 || t.TTLMinSeconds < 0 || t.TTLMaxSeconds < 0 || t.CacheSize < 0 || t.MaxInflight < 0 {
+		return runtimeTuning{}, fmt.Errorf("%w: tuning values cannot be negative", ErrInvalidPolicy)
+	}
+	if t.TimeoutMs != 0 && (t.TimeoutMs < int(minDocumentTimeout/time.Millisecond) || t.TimeoutMs > int(maxDocumentTimeout/time.Millisecond)) {
+		return runtimeTuning{}, fmt.Errorf("%w: tuning timeoutMs must be 0 or between %d and %d", ErrInvalidPolicy, minDocumentTimeout/time.Millisecond, maxDocumentTimeout/time.Millisecond)
+	}
+	if t.TTLMinSeconds != 0 && (t.TTLMinSeconds < 1 || t.TTLMinSeconds > int(maxDocumentTTLMin/time.Second)) {
+		return runtimeTuning{}, fmt.Errorf("%w: tuning ttlMinSeconds must be 0 or between 1 and %d", ErrInvalidPolicy, int(maxDocumentTTLMin/time.Second))
+	}
+	if t.TTLMaxSeconds != 0 && (t.TTLMaxSeconds < 1 || t.TTLMaxSeconds > int(maxDocumentTTLMax/time.Second)) {
+		return runtimeTuning{}, fmt.Errorf("%w: tuning ttlMaxSeconds must be 0 or between 1 and %d", ErrInvalidPolicy, int(maxDocumentTTLMax/time.Second))
+	}
+	cacheSize := t.CacheSize
+	if cacheSize == 0 {
+		cacheSize = defaultCacheSize
+	}
+	if cacheSize < minDocumentCache || cacheSize > maxDocumentCache {
+		return runtimeTuning{}, fmt.Errorf("%w: tuning cacheSize must be 0 or between %d and %d", ErrInvalidPolicy, minDocumentCache, maxDocumentCache)
+	}
+	maxInflight := t.MaxInflight
+	if maxInflight == 0 {
+		maxInflight = defaultMaxInflight
+	}
+	if maxInflight < 1 || maxInflight > maxDocumentInflight {
+		return runtimeTuning{}, fmt.Errorf("%w: tuning maxInflight must be 0 or between 1 and %d", ErrInvalidPolicy, maxDocumentInflight)
+	}
+	timeout := time.Duration(t.TimeoutMs) * time.Millisecond
+	if timeout == 0 {
+		timeout = defaultTimeout
+	}
+	ttlMin := time.Duration(t.TTLMinSeconds) * time.Second
+	if ttlMin == 0 {
+		ttlMin = defaultTTLMin
+	}
+	ttlMax := time.Duration(t.TTLMaxSeconds) * time.Second
+	if ttlMax == 0 {
+		ttlMax = defaultTTLMax
+	}
+	if ttlMax < ttlMin {
+		return runtimeTuning{}, fmt.Errorf("%w: effective tuning ttlMaxSeconds must be at least ttlMinSeconds", ErrInvalidPolicy)
+	}
+	return runtimeTuning{
+		timeout: timeout, ttlMin: ttlMin, ttlMax: ttlMax,
+		cacheSize: cacheSize, maxInflight: maxInflight,
+	}, nil
 }
 
 // DefaultDocument is what a gateway with no DNS state starts from.
@@ -136,6 +200,12 @@ func DefaultDocument() Document {
 
 // Validate checks a candidate document without applying it.
 func (d Document) Validate() error {
+	if d.Policy.Rules == nil {
+		return fmt.Errorf("%w: policy rules must be an array", ErrInvalidPolicy)
+	}
+	if !d.Policy.rulesAreGrouped() {
+		return fmt.Errorf("%w: hand-written rules must precede subscriptions", ErrInvalidPolicy)
+	}
 	if err := d.Policy.Validate(); err != nil {
 		return err
 	}
@@ -150,9 +220,12 @@ func (d Document) Validate() error {
 	}
 	if g := strings.TrimSpace(d.Gateway); g != "" {
 		addr, err := netip.ParseAddr(g)
-		if err != nil || !addr.Unmap().Is4() {
-			return fmt.Errorf("%w: gateway %q must be an IPv4 address", ErrInvalidPolicy, d.Gateway)
+		if err != nil || !usableGateway(addr) {
+			return fmt.Errorf("%w: gateway %q must be a usable unicast IPv4 address", ErrInvalidPolicy, d.Gateway)
 		}
+	}
+	if _, err := d.Tuning.normalized(); err != nil {
+		return err
 	}
 	return nil
 }
@@ -174,15 +247,17 @@ type Service struct {
 	// without this outer lock a later revision could publish before an earlier
 	// writer resumes and installs stale runtime state.
 	updateMu sync.Mutex
+	closing  atomic.Bool
 
 	subs *subscriptions
 }
 
 type preparedDocument struct {
-	policy       *compiledPolicy
-	china, trust []MemberSpec
-	ecs          netip.Prefix
-	gateway      netip.Addr
+	policy     *compiledPolicy
+	ups        *upstreams
+	localNames map[string]struct{}
+	gateway    netip.Addr
+	tuning     runtimeTuning
 }
 
 // Option configures process-level integration without putting process control
@@ -224,38 +299,12 @@ func Open(stateDir string, options ...Option) (*Service, error) {
 	if err := current.Validate(); err != nil {
 		return nil, err
 	}
-	// A document written before the seed emitted an explicit list carries a nil
-	// slice, which marshals back as `null` on every subsequent write. Normalise
-	// it on the way in so an upgraded gateway converges to `[]` the first time
-	// anything writes, rather than keeping the foot-gun until an operator
-	// happens to add a rule.
-	//
-	// The same pass groups hand-written rules ahead of subscriptions. A gateway
-	// configured while the two were edited as one interleaved list converges on
-	// load, not on the next write -- otherwise it would keep resolving in the
-	// old precedence while the console showed the new one.
-	if current.Policy.Rules == nil || !current.Policy.rulesAreGrouped() {
-		if _, err := doc.Update("", func(d Document) (Document, error) {
-			if d.Policy.Rules == nil {
-				d.Policy.Rules = []Rule{}
-			}
-			d.Policy = d.Policy.ordered()
-			return d, nil
-		}); err != nil {
-			return nil, fmt.Errorf("5gpn/dns: normalise the policy list: %w", err)
-		}
-		current = doc.Get().Value
-	}
-
-	tuning := current.Tuning
+	tuning, _ := current.Tuning.normalized()
 	s := &Service{
 		doc: doc,
 		resolver: NewResolver(Options{
-			Timeout:     time.Duration(tuning.TimeoutMs) * time.Millisecond,
-			TTLMin:      time.Duration(tuning.TTLMinSeconds) * time.Second,
-			TTLMax:      time.Duration(tuning.TTLMaxSeconds) * time.Second,
-			CacheSize:   tuning.CacheSize,
-			MaxInflight: tuning.MaxInflight,
+			Timeout: tuning.timeout, TTLMin: tuning.ttlMin, TTLMax: tuning.ttlMax,
+			CacheSize: tuning.cacheSize, MaxInflight: tuning.maxInflight,
 		}),
 		ing:      &ingress.Ingress{},
 		rulesDir: rulesDir,
@@ -270,7 +319,7 @@ func Open(stateDir string, options ...Option) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.publish(current, prepared)
+	s.publish(prepared)
 	s.subs = newSubscriptions(s)
 	return s, nil
 }
@@ -297,6 +346,10 @@ func (s *Service) Document() (Document, string) {
 func (s *Service) Update(revision string, mutate func(Document) (Document, error)) (Document, string, error) {
 	s.updateMu.Lock()
 	defer s.updateMu.Unlock()
+	if s.closing.Load() {
+		document, currentRevision := s.Document()
+		return document, currentRevision, errors.New("5gpn/dns: service is shutting down")
+	}
 
 	var prepared *preparedDocument
 	snap, err := s.doc.Update(revision, func(current Document) (Document, error) {
@@ -307,13 +360,19 @@ func (s *Service) Update(revision string, mutate func(Document) (Document, error
 		// Group before validating, so what is checked is what will be stored
 		// and what will run.
 		next.Policy = next.Policy.ordered()
-		// Listener and certificate paths are installation-owned. Binding a
+		// Listener, certificate paths, and the client gateway coordinate are
+		// installation-owned. Binding a
 		// complete replacement while the unchanged critical sockets are live is
 		// impossible without socket activation, and persisting before a bind
 		// succeeds can turn one rejected API write into a permanent restart loop.
-		// Whole-document clients therefore round-trip this section unchanged.
-		if next.Listen != current.Listen && s.bound != (Listen{}) {
+		// The gateway also feeds installation-owned data-plane guards outside this
+		// document. Whole-document clients therefore round-trip both fields
+		// unchanged; the checked installer transaction is their only writer.
+		if next.Listen != current.Listen {
 			return current, fmt.Errorf("%w: listener settings are installation-owned", ErrInvalidPolicy)
+		}
+		if next.Gateway != current.Gateway {
+			return current, fmt.Errorf("%w: gateway is installation-owned and must be round-tripped unchanged", ErrInvalidPolicy)
 		}
 		prepared, err = prepareDocument(next, s.rulesDir)
 		if err != nil {
@@ -322,9 +381,13 @@ func (s *Service) Update(revision string, mutate func(Document) (Document, error
 		return next, nil
 	})
 	if err != nil {
+		if prepared != nil && prepared.ups != nil {
+			prepared.ups.china.Close()
+			prepared.ups.trust.Close()
+		}
 		return snap.Value, snap.Revision, err
 	}
-	s.publish(snap.Value, prepared)
+	s.publish(prepared)
 	s.subs.wakeUp()
 	return snap.Value, snap.Revision, nil
 }
@@ -332,6 +395,9 @@ func (s *Service) Update(revision string, mutate func(Document) (Document, error
 func (s *Service) refreshCompiledPolicy() error {
 	s.updateMu.Lock()
 	defer s.updateMu.Unlock()
+	if s.closing.Load() {
+		return errors.New("5gpn/dns: service is shutting down")
+	}
 	document, _ := s.Document()
 	compiled, err := compile(document.Policy, s.rulesDir, nil)
 	if err != nil {
@@ -366,17 +432,29 @@ func prepareDocument(d Document, rulesDir string) (*preparedDocument, error) {
 	if g := strings.TrimSpace(d.Gateway); g != "" {
 		gateway, _ = netip.ParseAddr(g)
 	}
-	return &preparedDocument{policy: policy, china: china, trust: trust, ecs: ecs, gateway: gateway}, nil
+	chinaGroup := newGroup("china", china)
+	chinaGroup.SetECS(ecs)
+	localNames := make(map[string]struct{}, len(d.LocalNames))
+	for _, name := range d.LocalNames {
+		if name = normalizeDomain(name); name != "" {
+			localNames[name] = struct{}{}
+		}
+	}
+	tuning, _ := d.Tuning.normalized()
+	return &preparedDocument{
+		policy:     policy,
+		ups:        &upstreams{china: chinaGroup, trust: newGroup("trust", trust)},
+		localNames: localNames,
+		gateway:    gateway,
+		tuning:     tuning,
+	}, nil
 }
 
 // publish applies only objects that were completely prepared before the state
 // document became durable. It cannot fail, so a successful revision can never
 // describe runtime state the resolver refused to install.
-func (s *Service) publish(d Document, prepared *preparedDocument) {
-	s.resolver.setCompiledPolicy(prepared.policy)
-	s.resolver.SetUpstreams(prepared.china, prepared.trust, prepared.ecs)
-	s.resolver.SetLocalNames(d.LocalNames)
-	s.resolver.SetGateway(prepared.gateway)
+func (s *Service) publish(prepared *preparedDocument) {
+	s.resolver.applyDocumentRuntime(prepared.policy, prepared.ups, prepared.localNames, prepared.gateway, prepared.tuning)
 }
 
 // Listen binds the configured listeners.
@@ -387,9 +465,9 @@ func (s *Service) Listen() error {
 
 // relisten rebinds only when the listener configuration actually changed.
 //
-// Unconditional rebinding would drop :853 on every unrelated edit -- a policy
-// rule, an upstream, a gateway address -- and each of those would be a moment
-// where every client on the network has no resolver.
+// Unconditional rebinding would drop :853 on every unrelated policy, upstream,
+// or tuning edit, and each would be a moment where every client on the network
+// has no resolver.
 func (s *Service) relisten(want Listen) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -432,8 +510,45 @@ func (s *Service) validateRequiredListeners(want Listen) error {
 	if !s.requireCriticalListeners {
 		return nil
 	}
+	return ValidateRequiredListeners(want)
+}
+
+// ValidateRequiredListeners applies the monolith's critical DNS listener
+// boundary without binding either socket. One-shot state validation uses the
+// same check as startup while remaining read-only.
+func ValidateRequiredListeners(want Listen) error {
 	if strings.TrimSpace(want.DoT) == "" || strings.TrimSpace(want.Origin) == "" {
 		return errors.New("5gpn/dns: both DoT and origin listeners are required")
+	}
+	return nil
+}
+
+// ValidateInstalledListeners checks the installation-owned DNS listener
+// boundary without binding a socket or reading certificate material. The
+// installer uses this before publication; the paths and loopback coordinates
+// are fixed product state rather than operator policy.
+func ValidateInstalledListeners(want Listen) error {
+	if err := ValidateRequiredListeners(want); err != nil {
+		return err
+	}
+	const (
+		installedDoT         = ":853"
+		installedDebug       = "127.0.0.1:5353"
+		installedOrigin      = "127.0.0.1:5354"
+		installedCertificate = "/etc/5gpn/cert/dot/current/fullchain.pem"
+		installedPrivateKey  = "/etc/5gpn/cert/dot/current/privkey.pem"
+	)
+	if want.DoT != installedDoT || want.Debug != installedDebug || want.Origin != installedOrigin {
+		return fmt.Errorf(
+			"5gpn/dns: listener coordinates must be DoT %q, debug %q, and origin %q",
+			installedDoT, installedDebug, installedOrigin,
+		)
+	}
+	if want.Certificate != installedCertificate || want.PrivateKey != installedPrivateKey {
+		return fmt.Errorf(
+			"5gpn/dns: DoT certificate paths must be %q and %q",
+			installedCertificate, installedPrivateKey,
+		)
 	}
 	return nil
 }
@@ -463,13 +578,23 @@ func (s *Service) Subscriptions() []SubscriptionStatus { return s.subs.snapshot(
 
 // Shutdown stops the listeners and the subscription refresher.
 func (s *Service) Shutdown(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.closing.Store(true)
 	s.subs.stopRun()
+	// Wait for a document transaction that entered before closing became
+	// visible. Update rechecks closing under this same lock, so nothing can
+	// publish a fresh upstream generation after the final pools are closed.
+	s.updateMu.Lock()
+	s.updateMu.Unlock()
 	s.mu.Lock()
 	ing := s.ing
 	s.mu.Unlock()
 	if ing != nil {
 		ing.Shutdown(ctx)
 	}
+	s.resolver.Close()
 }
 
 // certSource serves the DoT leaf, re-reading it as it is renewed.

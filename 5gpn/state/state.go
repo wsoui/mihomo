@@ -31,10 +31,10 @@ import (
 // ErrRevisionConflict is returned when an update names a revision that is no
 // longer current.
 //
-// This is the one piece of concurrency control that survives, and it survives
-// for a reason that has nothing to do with processes: two operators with the
-// extensions page open in two tabs will otherwise last-write-wins each other
-// silently. The API turns this into a 409.
+// This is the per-document optimistic concurrency check used by the 5gpn
+// document APIs. It exists for a reason that has nothing to do with processes:
+// two operators with the same page open in two tabs will otherwise
+// last-write-wins each other silently. The API turns this into a 409.
 var ErrRevisionConflict = errors.New("5gpn/state: revision conflict")
 
 // Doc is a JSON document held in memory and mirrored to disk.
@@ -58,11 +58,11 @@ type Snapshot[T any] struct {
 // New opens the document at path, creating it with zero if absent.
 func New[T any](path string, zero T) (*Doc[T], error) {
 	d := &Doc[T]{path: path}
-	raw, err := os.ReadFile(path)
+	raw, err := ReadPrivateFile(path, MaxDocumentBytes)
 	switch {
 	case err == nil:
 		var value T
-		if err := json.Unmarshal(raw, &value); err != nil {
+		if err := DecodeJSONBytes(raw, MaxDocumentBytes, &value); err != nil {
 			// Refuse rather than silently reset. A document that fails to parse
 			// is either a bug or a partial write nothing else can explain, and
 			// replacing it with defaults would discard the operator's
@@ -94,8 +94,9 @@ func (d *Doc[T]) Get() Snapshot[T] {
 //
 // An empty expected revision means "I do not care what it was" and is for
 // internal callers that own the document outright. Any other value must match
-// the current revision or the update is refused; that is the whole of the
-// optimistic concurrency the system needs.
+// the current revision or the update is refused. This protects one document
+// from stale API writes; mutexes, atomic publication, and other subsystem fences
+// enforce their separate ordering and durability contracts.
 func (d *Doc[T]) Update(expected string, mutate func(T) (T, error)) (Snapshot[T], error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -174,6 +175,14 @@ func (d *Doc[T]) write(value T) error {
 // the old inode -- or the temp file that was then removed. A caller who was told
 // the write succeeded would be wrong in a way nothing reports.
 func WriteFile(path string, data []byte) error {
+	return writeFile(path, data, syncDir)
+}
+
+func writeFile(path string, data []byte, syncDirectory func(string) error) error {
+	return writeFileMode(path, data, 0o600, syncDirectory)
+}
+
+func writeFileMode(path string, data []byte, mode os.FileMode, syncDirectory func(string) error) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
 	if err != nil {
@@ -186,6 +195,14 @@ func WriteFile(path string, data []byte) error {
 		tmp.Close()
 		return fmt.Errorf("5gpn/state: write %s: %w", tmpName, err)
 	}
+	// The final mode is inode state just like the bytes. Set it before the file
+	// fsync and rename so a pathname watcher can never observe an intermediate
+	// 0600 certificate request, and so a successful return covers durability of
+	// both the contents and the permissions.
+	if err := tmp.Chmod(mode); err != nil {
+		tmp.Close()
+		return fmt.Errorf("5gpn/state: chmod %s: %w", tmpName, err)
+	}
 	if err := tmp.Sync(); err != nil {
 		tmp.Close()
 		return fmt.Errorf("5gpn/state: fsync %s: %w", tmpName, err)
@@ -193,13 +210,19 @@ func WriteFile(path string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("5gpn/state: close %s: %w", tmpName, err)
 	}
-	if err := os.Chmod(tmpName, 0o600); err != nil {
-		return fmt.Errorf("5gpn/state: chmod %s: %w", tmpName, err)
-	}
 	if err := os.Rename(tmpName, path); err != nil {
 		return fmt.Errorf("5gpn/state: rename onto %s: %w", path, err)
 	}
-	return syncDir(dir)
+	if err := syncDirectory(dir); err != nil {
+		// The rename has happened, but a crash may still lose the directory
+		// entry. Continuing would leave the in-memory revision intentionally on
+		// the old value while the live pathname already contains the new one.
+		// That is a process-fatal invariant, not an ordinary retryable write
+		// failure. The process owner installs the fatal handler; one-shot tools
+		// still receive a typed error and terminate their operation.
+		return reportCommitAmbiguous(path, err)
+	}
+	return nil
 }
 
 func syncDir(dir string) error {
@@ -240,13 +263,7 @@ func revisionOf(raw []byte) string {
 // would be protecting a secret that is not one, by giving a process that holds
 // the CA signing key a capability it does not otherwise need.
 func WritePublicFile(path string, data []byte) error {
-	if err := WriteFile(path, data); err != nil {
-		return err
-	}
-	if err := os.Chmod(path, 0o644); err != nil {
-		return fmt.Errorf("5gpn/state: chmod %s: %w", path, err)
-	}
-	return nil
+	return writeFileMode(path, data, 0o644, syncDir)
 }
 
 // Dir returns the 5gpn state directory beneath mihomo's home, creating it.

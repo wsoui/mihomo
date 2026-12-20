@@ -3,6 +3,7 @@ package dns
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net"
 	"os"
 	"path/filepath"
@@ -101,6 +102,29 @@ func askOverWire(t *testing.T, addr, name string, qtype uint16) *D.Msg {
 func startService(t *testing.T, upstream string) (*Service, string, string) {
 	t.Helper()
 	dir := t.TempDir()
+	debugAddr := freePort(t)
+	originAddr := freePort(t)
+	seed := DefaultDocument()
+	seed.Listen.DoT = ""
+	seed.Listen.Debug = debugAddr
+	seed.Listen.Origin = originAddr
+	seed.Gateway = "198.51.100.1"
+	seed.Upstreams.China = []string{upstream}
+	seed.Upstreams.Trust = []string{upstream}
+	seed.Policy = Policy{
+		Fallback: FallbackAuto,
+		Rules: []Rule{
+			{ID: "steer", Kind: KindDomainSuffix, Value: "corp.example", Intent: IntentProxy, Enabled: true},
+			{ID: "deny", Kind: KindDomainSuffix, Value: "ads.example", Intent: IntentBlock, Enabled: true},
+		},
+	}
+	raw, err := json.Marshal(seed)
+	if err != nil {
+		t.Fatalf("marshal seed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "dns.json"), raw, 0o600); err != nil {
+		t.Fatalf("write seed: %v", err)
+	}
 
 	svc, err := Open(dir)
 	if err != nil {
@@ -112,29 +136,6 @@ func startService(t *testing.T, upstream string) (*Service, string, string) {
 		svc.Shutdown(ctx)
 	})
 
-	debugAddr := freePort(t)
-	originAddr := freePort(t)
-
-	_, revision := svc.Document()
-	_, _, err = svc.Update(revision, func(d Document) (Document, error) {
-		d.Listen.DoT = ""
-		d.Listen.Debug = debugAddr
-		d.Listen.Origin = originAddr
-		d.Gateway = "198.51.100.1"
-		d.Upstreams.China = []string{upstream}
-		d.Upstreams.Trust = []string{upstream}
-		d.Policy = Policy{
-			Fallback: FallbackAuto,
-			Rules: []Rule{
-				{ID: "steer", Kind: KindDomainSuffix, Value: "corp.example", Intent: IntentProxy, Enabled: true},
-				{ID: "deny", Kind: KindDomainSuffix, Value: "ads.example", Intent: IntentBlock, Enabled: true},
-			},
-		}
-		return d, nil
-	})
-	if err != nil {
-		t.Fatalf("Update: %v", err)
-	}
 	if err := svc.Listen(); err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
@@ -296,6 +297,53 @@ func TestListenerChangeDoesNotPublishDocument(t *testing.T) {
 	}
 	if reply := askOverWire(t, clientAddr, "www.corp.example", D.TypeA); reply.Rcode != D.RcodeSuccess {
 		t.Fatalf("old listener stopped after rejected update: %s", D.RcodeToString[reply.Rcode])
+	}
+}
+
+func TestGatewayChangeDoesNotPublishDocument(t *testing.T) {
+	upstream := upstreamServer(t, "192.0.2.94")
+	svc, clientAddr, _ := startService(t, upstream)
+
+	beforeDocument, beforeRevision := svc.Document()
+	beforeRuntime := svc.resolver.snapshot()
+	documentPath := filepath.Join(filepath.Dir(svc.rulesDir), "dns.json")
+	beforeBytes, err := os.ReadFile(documentPath)
+	if err != nil {
+		t.Fatalf("read document before update: %v", err)
+	}
+
+	_, returnedRevision, err := svc.Update(beforeRevision, func(d Document) (Document, error) {
+		d.Gateway = "198.51.100.2"
+		return d, nil
+	})
+	if err == nil {
+		t.Fatal("gateway update changed an installation-owned coordinate")
+	}
+	if !strings.Contains(err.Error(), "gateway is installation-owned") {
+		t.Fatalf("gateway update error = %q", err)
+	}
+	if returnedRevision != beforeRevision {
+		t.Fatalf("returned revision = %q, want %q", returnedRevision, beforeRevision)
+	}
+	afterDocument, afterRevision := svc.Document()
+	if afterRevision != beforeRevision {
+		t.Fatalf("live revision moved from %q to %q", beforeRevision, afterRevision)
+	}
+	if afterDocument.Gateway != beforeDocument.Gateway {
+		t.Fatalf("live gateway changed from %q to %q", beforeDocument.Gateway, afterDocument.Gateway)
+	}
+	if svc.resolver.snapshot() != beforeRuntime {
+		t.Fatal("rejected gateway update changed the live runtime generation")
+	}
+	afterBytes, err := os.ReadFile(documentPath)
+	if err != nil {
+		t.Fatalf("read document after update: %v", err)
+	}
+	if !bytes.Equal(afterBytes, beforeBytes) {
+		t.Fatal("failed gateway update changed the persisted document")
+	}
+	if got := answerIPs(askOverWire(t, clientAddr, "www.corp.example", D.TypeA), 4); !equalStrings(got, []string{beforeDocument.Gateway}) {
+		t.Fatalf("client gateway answer = %v, want %s", got, beforeDocument.Gateway)
 	}
 }
 

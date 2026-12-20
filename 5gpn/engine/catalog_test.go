@@ -1,8 +1,10 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/metacubex/mihomo/5gpn/state"
 )
 
 // The catalog, at the two points where it can do harm: what it accepts off the
@@ -39,15 +43,66 @@ func (s stubFetch) RoundTrip(r *http.Request) (*http.Response, error) {
 	}, nil
 }
 
-func stubImporter(t *testing.T, served stubFetch) *Importer {
+type catalogReviewBarrier struct {
+	served  stubFetch
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *catalogReviewBarrier) RoundTrip(request *http.Request) (*http.Response, error) {
+	if request.URL.String() != catalogManifestURL {
+		return b.served.RoundTrip(request)
+	}
+	select {
+	case <-b.started:
+	default:
+		close(b.started)
+	}
+	select {
+	case <-b.release:
+	case <-request.Context().Done():
+		return nil, request.Context().Err()
+	}
+	return b.served.RoundTrip(request)
+}
+
+type catalogRedirectTransport struct {
+	served stubFetch
+	from   string
+	to     string
+}
+
+func (t catalogRedirectTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	if request.URL.String() != t.from {
+		return t.served.RoundTrip(request)
+	}
+	return &http.Response{
+		StatusCode: http.StatusFound,
+		Body:       io.NopCloser(strings.NewReader("redirect")),
+		Header:     http.Header{"Location": []string{t.to}},
+		Request:    request,
+	}, nil
+}
+
+func stubImporterTransport(t *testing.T, transport http.RoundTripper) *Importer {
 	t.Helper()
-	imp := &Importer{client: &http.Client{Transport: served}, now: time.Now}
+	imp := &Importer{client: &http.Client{Transport: transport, CheckRedirect: redirectPolicy}, now: time.Now}
 	previous := importerRef.Load()
 	SetImporter(imp)
 	t.Cleanup(func() { importerRef.Store(previous) })
 	return imp
 }
 
+func stubImporter(t *testing.T, served stubFetch) *Importer {
+	t.Helper()
+	return stubImporterTransport(t, served)
+}
+
+// catalogIndexURL is the URL the importer-level tests below pass explicitly.
+// It is deliberately not officialCatalogIndexURL: imp.catalog parses whatever
+// it is pointed at, and keeping the two distinct means an engine-level test
+// that stubbed the wrong host fails instead of quietly following whichever
+// index this Core happens to be compiled with.
 const catalogIndexURL = "https://catalog.example.com/index.json"
 const catalogManifestURL = "https://catalog.example.com/example.yaml"
 
@@ -70,8 +125,7 @@ func catalogIndexJSON(t *testing.T, capabilities string, digest string) string {
       "tags": ["testing"],
       "license": {"spdx": "MIT"},
       "manifest": {"url": %q, "sha256": %q, "size": 1234},
-      "resources": [],
-      "policy": {"clientRules": 4, "policyRules": 0, "captureRules": 4, "digest": "beef"},
+      "futurePublisherMetadata": {"reviewHint": "newer-core-only"},
       "capabilities": %s
     }
   ]
@@ -90,10 +144,9 @@ const honestCapabilities = `{
         "routingRuleCount": 1
       }`
 
-// The published index carries fields this build does not use -- a `policy`
-// projection of the retired overlay compiler. Rejecting unknown fields is what made the
-// previous implementation refuse whole catalogs whenever a publisher added
-// something for a newer core, so the decode ignores them.
+// A publisher may add metadata for a newer core. Rejecting that generic field
+// would hide every otherwise usable entry from older gateways, so catalog
+// decoding remains lenient while review trusts only the fields it understands.
 func TestACatalogWithFieldsThisBuildDoesNotUseStillDecodes(t *testing.T) {
 	imp := stubImporter(t, stubFetch{catalogIndexURL: catalogIndexJSON(t, honestCapabilities, "")})
 
@@ -112,32 +165,25 @@ func TestACatalogWithFieldsThisBuildDoesNotUseStillDecodes(t *testing.T) {
 	}
 }
 
-// One malformed listing must not hide every other extension a publisher offers,
-// so a bad entry is dropped rather than failing the catalog.
-func TestUnusableEntriesAreDroppedRatherThanFailingTheCatalog(t *testing.T) {
+// A partially usable response is not a complete snapshot. Publishing only the
+// good prefix would make a malformed entry look deleted, so the whole fetch is
+// rejected and the cache layer can retain its prior complete index.
+func TestAPartialCatalogIsRejectedRatherThanPublished(t *testing.T) {
 	index := `{
   "apiVersion": "5gpn.io/marketplace/v1",
   "kind": "ExtensionMarketplace",
   "metadata": {"id": "io.5gpn.official"},
   "entries": [
-    {"id": "Bad Id", "manifest": {"url": "https://catalog.example.com/a.yaml", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
-    {"id": "insecure.plugin", "manifest": {"url": "http://catalog.example.com/b.yaml", "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
-    {"id": "short-digest.plugin", "manifest": {"url": "https://catalog.example.com/short.yaml", "sha256": "cc"}},
     {"id": "good.plugin", "manifest": {"url": "https://catalog.example.com/c.yaml", "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}},
-    {"id": "good.plugin", "manifest": {"url": "https://catalog.example.com/d.yaml", "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}}
+    {"id": "bad.plugin", "manifest": {"url": "https://catalog.example.com/b.yaml", "sha256": "short"}}
   ]
 }`
 	imp := stubImporter(t, stubFetch{catalogIndexURL: index})
 
-	decoded, err := imp.catalog(context.Background(), catalogIndexURL)
-	if err != nil {
-		t.Fatalf("catalog: %v", err)
-	}
-	if len(decoded.Entries) != 1 || decoded.Entries[0].ID != "good.plugin" {
-		t.Fatalf("kept %+v, want only good.plugin", decoded.Entries)
-	}
-	if decoded.Entries[0].Manifest.URL != "https://catalog.example.com/c.yaml" {
-		t.Errorf("the duplicate replaced the first entry: %q", decoded.Entries[0].Manifest.URL)
+	if _, err := imp.catalog(context.Background(), catalogIndexURL); err == nil {
+		t.Fatal("a partially valid catalog replaced the complete snapshot")
+	} else if !strings.Contains(err.Error(), "bad.plugin") {
+		t.Fatalf("partial-catalog error did not identify the bad entry: %v", err)
 	}
 }
 
@@ -154,15 +200,13 @@ func TestSomethingThatIsNotACatalogIsRefused(t *testing.T) {
 
 func catalogTestEngine(t *testing.T) *Engine {
 	t.Helper()
-	document := fmt.Sprintf(`{
-  "version": 6,
+	return newTestEngine(t, `{
+  "version": 7,
   "execution_order": [],
   "tls_cert": "/etc/5gpn/intercept/tls/fullchain.pem",
   "tls_key": "/etc/5gpn/intercept/tls/privkey.pem",
-  "mitm": {"enabled": false, "http2": true, "http3": false},
-  "catalogs": [{"id": "io.5gpn.official", "name": "Official", "url": %q, "enabled": true}]
-}`, catalogIndexURL)
-	return newTestEngine(t, document)
+  "mitm": {"enabled": false, "http2": true, "http3": false}
+}`)
 }
 
 // The happy path, which is also what makes the refusals below meaningful: an
@@ -170,12 +214,12 @@ func catalogTestEngine(t *testing.T) *Engine {
 // the same Candidate a pasted URL would produce.
 func TestAnHonestCatalogEntryReviewsLikeAPastedURL(t *testing.T) {
 	stubImporter(t, stubFetch{
-		catalogIndexURL:    catalogIndexJSON(t, honestCapabilities, ""),
-		catalogManifestURL: validManifest,
+		officialCatalogIndexURL: catalogIndexJSON(t, honestCapabilities, ""),
+		catalogManifestURL:      validManifest,
 	})
 	e := catalogTestEngine(t)
 
-	candidate, err := e.ReviewCatalogEntry(context.Background(), "io.5gpn.official", "example.plugin")
+	candidate, err := e.ReviewCatalogEntry(context.Background(), "example.plugin")
 	if err != nil {
 		t.Fatalf("ReviewCatalogEntry: %v", err)
 	}
@@ -187,6 +231,55 @@ func TestAnHonestCatalogEntryReviewsLikeAPastedURL(t *testing.T) {
 	}
 	if candidate.Installed != "" {
 		t.Errorf("nothing is installed, but the review reported %q", candidate.Installed)
+	}
+}
+
+// A review that is still fetching must not be relabelled by a write that lands
+// while it waits. The reviewed entry and the revision the operator will quote
+// back have to come from the same committed document, so the conflict is
+// reported rather than the stale candidate being handed back under a revision
+// that no longer describes it.
+func TestCatalogReviewDoesNotMixAStaleSourceWithANewRevision(t *testing.T) {
+	barrier := &catalogReviewBarrier{
+		served: stubFetch{
+			officialCatalogIndexURL: catalogIndexJSON(t, honestCapabilities, ""),
+			catalogManifestURL:      validManifest,
+		},
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	setTestImporter(t, &Importer{client: &http.Client{Transport: barrier}, now: time.Now})
+	e := catalogTestEngine(t)
+	initialRevision := e.Revision()
+	type result struct {
+		revision string
+		err      error
+	}
+	done := make(chan result, 1)
+	go func() {
+		_, _, revision, err := e.ReviewCatalogEntryView(
+			context.Background(), "example.plugin",
+		)
+		done <- result{revision: revision, err: err}
+	}()
+	<-barrier.started
+	// Any committed write will do; this one touches nothing the review reads,
+	// which is the point — the review is stale because the document moved, not
+	// because its own inputs changed.
+	_, changedRevision, err := e.SetSettings(initialRevision, MITMSettings{Enabled: false, HTTP2: false, HTTP3: false})
+	if err != nil {
+		t.Fatalf("SetSettings: %v", err)
+	}
+	if changedRevision == initialRevision {
+		t.Fatalf("the concurrent write did not advance the revision from %q", initialRevision)
+	}
+	close(barrier.release)
+	got := <-done
+	if !errors.Is(got.err, state.ErrRevisionConflict) {
+		t.Fatalf("ReviewCatalogEntryView error = %v, want revision conflict", got.err)
+	}
+	if got.revision != changedRevision {
+		t.Fatalf("review returned revision %q, want current %q", got.revision, changedRevision)
 	}
 }
 
@@ -219,8 +312,8 @@ func TestCatalogProjectsWhetherTheInstalledManifestIsCurrent(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			stubImporter(t, stubFetch{
-				catalogIndexURL: catalogIndexJSON(t, honestCapabilities, ""),
-				oldURL:          test.installedBody,
+				officialCatalogIndexURL: catalogIndexJSON(t, honestCapabilities, ""),
+				oldURL:                  test.installedBody,
 			})
 			e := catalogTestEngine(t)
 			installFromCatalog(t, e, oldURL)
@@ -229,10 +322,10 @@ func TestCatalogProjectsWhetherTheInstalledManifestIsCurrent(t *testing.T) {
 			if err != nil {
 				t.Fatalf("CatalogWithRevision: %v", err)
 			}
-			if len(view.Sources) != 1 || len(view.Sources[0].Entries) != 1 {
+			if len(view.Entries) != 1 {
 				t.Fatalf("catalog view = %+v", view)
 			}
-			entry := view.Sources[0].Entries[0]
+			entry := view.Entries[0]
 			if entry.InstalledVersion != test.wantInstalledVer || entry.InstalledCurrent != test.wantCurrent {
 				t.Fatalf("installed version %q current %v, want %q current %v",
 					entry.InstalledVersion, entry.InstalledCurrent, test.wantInstalledVer, test.wantCurrent)
@@ -247,12 +340,12 @@ func TestCatalogProjectsWhetherTheInstalledManifestIsCurrent(t *testing.T) {
 func TestAnEntryThatUnderstatesTheManifestIsRefused(t *testing.T) {
 	understated := strings.Replace(honestCapabilities, `"network": true`, `"network": false`, 1)
 	stubImporter(t, stubFetch{
-		catalogIndexURL:    catalogIndexJSON(t, understated, ""),
-		catalogManifestURL: validManifest,
+		officialCatalogIndexURL: catalogIndexJSON(t, understated, ""),
+		catalogManifestURL:      validManifest,
 	})
 	e := catalogTestEngine(t)
 
-	_, err := e.ReviewCatalogEntry(context.Background(), "io.5gpn.official", "example.plugin")
+	_, err := e.ReviewCatalogEntry(context.Background(), "example.plugin")
 	if err == nil {
 		t.Fatal("an entry claiming no network grant reviewed a manifest that takes one")
 	}
@@ -265,12 +358,12 @@ func TestAnEntryThatUnderstatesTheManifestIsRefused(t *testing.T) {
 // published, whatever either of them claims about capabilities.
 func TestAnEntryWhoseDigestDoesNotMatchIsRefused(t *testing.T) {
 	stubImporter(t, stubFetch{
-		catalogIndexURL:    catalogIndexJSON(t, honestCapabilities, strings.Repeat("a", 64)),
-		catalogManifestURL: validManifest,
+		officialCatalogIndexURL: catalogIndexJSON(t, honestCapabilities, strings.Repeat("a", 64)),
+		catalogManifestURL:      validManifest,
 	})
 	e := catalogTestEngine(t)
 
-	_, err := e.ReviewCatalogEntry(context.Background(), "io.5gpn.official", "example.plugin")
+	_, err := e.ReviewCatalogEntry(context.Background(), "example.plugin")
 	if err == nil {
 		t.Fatal("a manifest that does not match the published digest was reviewed")
 	}
@@ -279,9 +372,8 @@ func TestAnEntryWhoseDigestDoesNotMatchIsRefused(t *testing.T) {
 	}
 }
 
-func TestCatalogReviewDoesNotAuditExternalScriptResources(t *testing.T) {
+func TestCatalogReviewTreatsExternalScriptsAsLiveSnapshotDependencies(t *testing.T) {
 	const scriptURL = "https://scripts.example.com/action.js"
-	const scriptBody = "function transform(context) { return {}; }"
 	externalManifest := strings.Replace(
 		validManifest,
 		`inline: "function transform(context) { return {}; }"`,
@@ -292,29 +384,40 @@ func TestCatalogReviewDoesNotAuditExternalScriptResources(t *testing.T) {
 		t.Fatal("the fixture did not replace the inline script")
 	}
 	index := catalogIndexJSON(t, honestCapabilities, digestText(externalManifest))
-	index = strings.Replace(index, `"resources": []`,
-		`"resources": [{"path":"action.js","url":"https://scripts.example.com/action.js","sha256":"deadbeef","size":1}]`, 1)
-	stubImporter(t, stubFetch{
-		catalogIndexURL:    index,
-		catalogManifestURL: externalManifest,
-		scriptURL:          scriptBody,
-	})
+	served := stubFetch{
+		officialCatalogIndexURL: index,
+		catalogManifestURL:      externalManifest,
+		scriptURL:               "function transform(context) { return {}; }",
+	}
+	stubImporter(t, served)
 	e := catalogTestEngine(t)
 
-	if _, err := e.ReviewCatalogEntry(context.Background(), "io.5gpn.official", "example.plugin"); err != nil {
-		t.Fatalf("live external script bytes were audited against catalog resources: %v", err)
+	first, err := e.ReviewCatalogEntry(context.Background(), "example.plugin")
+	if err != nil {
+		t.Fatalf("first live script review: %v", err)
+	}
+	served[scriptURL] = "function transform(context) { return {headers: {set: {\"X-Live\": \"changed\"}}}; }"
+	second, err := e.ReviewCatalogEntry(context.Background(), "example.plugin")
+	if err != nil {
+		t.Fatalf("second live script review: %v", err)
+	}
+	if first.Detail.SourceDigest != second.Detail.SourceDigest {
+		t.Fatal("unchanged manifest bytes produced different manifest digests")
+	}
+	if first.Digest == second.Digest {
+		t.Fatal("changed live script bytes did not change the complete snapshot digest")
 	}
 }
 
 func TestAnEntryWhoseVersionDoesNotMatchIsRefused(t *testing.T) {
 	index := strings.Replace(catalogIndexJSON(t, honestCapabilities, ""), `"version": "1.2.0"`, `"version": "9.9.9"`, 1)
 	stubImporter(t, stubFetch{
-		catalogIndexURL:    index,
-		catalogManifestURL: validManifest,
+		officialCatalogIndexURL: index,
+		catalogManifestURL:      validManifest,
 	})
 	e := catalogTestEngine(t)
 
-	_, err := e.ReviewCatalogEntry(context.Background(), "io.5gpn.official", "example.plugin")
+	_, err := e.ReviewCatalogEntry(context.Background(), "example.plugin")
 	if err == nil {
 		t.Fatal("a catalog version that does not match the manifest was reviewed")
 	}
@@ -334,108 +437,163 @@ func TestAnAbsentRoutingRuleCountIsUnverifiedNotZero(t *testing.T) {
 		t.Fatal("the fixture did not drop routingRuleCount")
 	}
 	stubImporter(t, stubFetch{
-		catalogIndexURL:    catalogIndexJSON(t, silent, ""),
-		catalogManifestURL: validManifest,
+		officialCatalogIndexURL: catalogIndexJSON(t, silent, ""),
+		catalogManifestURL:      validManifest,
 	})
 	e := catalogTestEngine(t)
 
-	if _, err := e.ReviewCatalogEntry(context.Background(), "io.5gpn.official", "example.plugin"); err != nil {
+	if _, err := e.ReviewCatalogEntry(context.Background(), "example.plugin"); err != nil {
 		t.Fatalf("an index that predates routingRuleCount was refused: %v", err)
 	}
 }
 
-// A disabled catalog is still the operator's configuration and still has to be
-// listed, but nothing installs from it.
-func TestADisabledCatalogIsListedAndNotFetched(t *testing.T) {
-	stubImporter(t, stubFetch{})
-	document := fmt.Sprintf(`{
-  "version": 6,
-  "execution_order": [],
-  "tls_cert": "/etc/5gpn/intercept/tls/fullchain.pem",
-  "tls_key": "/etc/5gpn/intercept/tls/privkey.pem",
-  "mitm": {"enabled": false, "http2": true, "http3": false},
-  "catalogs": [{"id": "io.5gpn.official", "name": "Official", "url": %q, "enabled": false}]
-}`, catalogIndexURL)
-	e := newTestEngine(t, document)
-
-	view, err := e.Catalog(context.Background(), false)
-	if err != nil {
-		t.Fatalf("Catalog: %v", err)
-	}
-	if len(view.Sources) != 1 {
-		t.Fatalf("listed %d sources, want the disabled one", len(view.Sources))
-	}
-	// It was not fetched, so it carries neither entries nor a fetch failure.
-	if view.Sources[0].Error != "" {
-		t.Errorf("a disabled source reported a fetch error: %q", view.Sources[0].Error)
-	}
-	if _, err := e.ReviewCatalogEntry(context.Background(), "io.5gpn.official", "example.plugin"); err == nil {
-		t.Fatal("an entry was installed from a disabled catalog")
-	}
-}
-
-// A source that cannot be fetched still appears, with the reason. The page it
-// would otherwise break is the only place it can be corrected or removed.
+// The Marketplace that cannot be fetched still renders, with the reason. The
+// page it would otherwise break is the only place an operator learns that
+// discovery is down rather than empty.
 func TestAnUnreachableCatalogIsReportedRatherThanFailingTheList(t *testing.T) {
 	stubImporter(t, stubFetch{})
 	e := catalogTestEngine(t)
 
 	view, err := e.Catalog(context.Background(), false)
 	if err != nil {
-		t.Fatalf("one unreachable source failed the whole list: %v", err)
+		t.Fatalf("an unreachable Marketplace failed the whole read: %v", err)
 	}
-	if len(view.Sources) != 1 || view.Sources[0].Error == "" {
-		t.Fatalf("the unreachable source was not reported: %+v", view.Sources)
+	if view.URL != officialCatalogIndexURL {
+		t.Fatalf("catalog view URL = %q, want the built-in %q", view.URL, officialCatalogIndexURL)
+	}
+	if view.Error == "" {
+		t.Fatalf("the unreachable Marketplace was not reported: %+v", view)
+	}
+	if view.FetchedAt != "" || len(view.Entries) != 0 {
+		t.Fatalf("a Marketplace that never succeeded invented a snapshot: %+v", view)
 	}
 }
 
-func TestCatalogSourcesAreValidatedBeforeTheyAreStored(t *testing.T) {
-	for name, sources := range map[string][]CatalogSource{
-		"a plaintext URL":  {{ID: "a", URL: "http://example.com/i.json", Enabled: true}},
-		"a duplicate id":   {{ID: "a", URL: "https://one.example/i.json"}, {ID: "a", URL: "https://two.example/i.json"}},
-		"a duplicate URL":  {{ID: "a", URL: "https://one.example/i.json"}, {ID: "b", URL: "https://one.example/i.json"}},
-		"an invalid id":    {{ID: "Not An Id", URL: "https://one.example/i.json"}},
-		"a URL with a ref": {{ID: "a", URL: "https://one.example/i.json#frag"}},
+func TestFailedCatalogRefreshRetainsTheLastCompleteSnapshot(t *testing.T) {
+	partial := `{
+  "apiVersion": "5gpn.io/marketplace/v1",
+  "kind": "ExtensionMarketplace",
+  "metadata": {"id": "io.5gpn.official", "name": "Broken replacement"},
+  "entries": [
+    {"id": "good.plugin", "manifest": {"url": "https://catalog.example.com/good.yaml", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+    {"id": "bad.plugin", "manifest": {"url": "https://catalog.example.com/bad.yaml", "sha256": "short"}}
+  ]
+}`
+	for name, breakFetch := range map[string]func(stubFetch){
+		"network failure": func(served stubFetch) { delete(served, officialCatalogIndexURL) },
+		"JSON failure":    func(served stubFetch) { served[officialCatalogIndexURL] = `{"apiVersion":` },
+		"duplicate field": func(served stubFetch) {
+			served[officialCatalogIndexURL] = strings.Replace(
+				served[officialCatalogIndexURL],
+				`"kind": "ExtensionMarketplace"`,
+				`"kind": "ExtensionMarketplace", "kind": "ExtensionMarketplace"`,
+				1,
+			)
+		},
+		"missing entries": func(served stubFetch) {
+			served[officialCatalogIndexURL] = `{"apiVersion":"5gpn.io/marketplace/v1","kind":"ExtensionMarketplace","metadata":{}}`
+		},
+		"partial index": func(served stubFetch) { served[officialCatalogIndexURL] = partial },
 	} {
-		if _, err := normaliseCatalogSources(sources); err == nil {
-			t.Errorf("%s was accepted", name)
-		}
-	}
+		t.Run(name, func(t *testing.T) {
+			served := stubFetch{officialCatalogIndexURL: catalogIndexJSON(t, honestCapabilities, "")}
+			stubImporter(t, served)
+			e := catalogTestEngine(t)
 
-	tooMany := make([]CatalogSource, 0, maxCatalogSources+1)
-	for i := 0; i <= maxCatalogSources; i++ {
-		tooMany = append(tooMany, CatalogSource{ID: fmt.Sprintf("source%d", i), URL: fmt.Sprintf("https://example.com/%d.json", i)})
-	}
-	if _, err := normaliseCatalogSources(tooMany); err == nil {
-		t.Errorf("%d catalogs were accepted", len(tooMany))
+			before, err := e.Catalog(context.Background(), false)
+			if err != nil {
+				t.Fatalf("initial catalog: %v", err)
+			}
+			if len(before.Entries) != 1 || before.Error != "" {
+				t.Fatalf("initial complete snapshot = %+v", before)
+			}
+			breakFetch(served)
+
+			after, err := e.Catalog(context.Background(), true)
+			if err != nil {
+				t.Fatalf("failed refresh broke the complete listing: %v", err)
+			}
+			if after.Error == "" {
+				t.Fatalf("failed refresh did not report its fetch error: %+v", after)
+			}
+			if after.FetchedAt != before.FetchedAt || after.Metadata != before.Metadata ||
+				len(after.Entries) != 1 || after.Entries[0].ID != before.Entries[0].ID {
+				t.Fatalf("failed refresh replaced prior snapshot:\n got %+v\nwant %+v plus error", after, before)
+			}
+		})
 	}
 }
 
-// The seeded document has to survive its own decode, catalog included.
-func TestTheSeededCatalogValidates(t *testing.T) {
-	if err := validateCatalogs(DefaultDocument().Catalogs); err != nil {
-		t.Fatalf("the seeded catalog does not validate: %v", err)
+func TestExpiredCatalogSurvivesARefreshFailure(t *testing.T) {
+	served := stubFetch{officialCatalogIndexURL: catalogIndexJSON(t, honestCapabilities, "")}
+	stubImporter(t, served)
+	e := catalogTestEngine(t)
+	if _, err := e.Catalog(context.Background(), false); err != nil {
+		t.Fatalf("initial catalog: %v", err)
+	}
+
+	e.catalogs.mu.Lock()
+	e.catalogs.fetchedAt = time.Now().Add(-catalogCacheTTL - time.Minute)
+	wantFetchedAt := e.catalogs.fetchedAt.UTC().Format(time.RFC3339)
+	e.catalogs.mu.Unlock()
+	delete(served, officialCatalogIndexURL)
+
+	view, err := e.Catalog(context.Background(), false)
+	if err != nil {
+		t.Fatalf("expired refresh failure broke the listing: %v", err)
+	}
+	if view.Error == "" || len(view.Entries) != 1 || view.Entries[0].ID != "example.plugin" {
+		t.Fatalf("expired snapshot was treated as deleted: %+v", view)
+	}
+	if view.FetchedAt != wantFetchedAt {
+		t.Fatalf("expired snapshot fetched_at = %q, want retained %q", view.FetchedAt, wantFetchedAt)
 	}
 }
 
-// The fixture is the first-party index as published, fetched from the URL the
-// seeded document names.
-//
-// Every other test here decodes a shape this file also wrote, which proves the
-// decoder agrees with itself. This one proves it agrees with the catalog the
-// gateway will actually fetch on its first day -- including the two fields the
-// publisher emits and this build ignores, `resources` and the retired `policy`
-// projection. Refresh it from officialCatalogURL when the published shape moves.
-func TestTheFirstPartyIndexAsPublishedDecodes(t *testing.T) {
+func TestSuccessfulCatalogRefreshAtomicallyReplacesTheSnapshot(t *testing.T) {
+	served := stubFetch{officialCatalogIndexURL: catalogIndexJSON(t, honestCapabilities, "")}
+	stubImporter(t, served)
+	e := catalogTestEngine(t)
+	if _, err := e.Catalog(context.Background(), false); err != nil {
+		t.Fatalf("initial catalog: %v", err)
+	}
+	served[officialCatalogIndexURL] = strings.Replace(
+		catalogIndexJSON(t, honestCapabilities, ""),
+		`"id": "example.plugin"`, `"id": "next.plugin"`, 1,
+	)
+
+	refreshed, err := e.Catalog(context.Background(), true)
+	if err != nil {
+		t.Fatalf("successful refresh: %v", err)
+	}
+	if refreshed.Error != "" || len(refreshed.Entries) != 1 || refreshed.Entries[0].ID != "next.plugin" {
+		t.Fatalf("successful refresh did not replace the complete snapshot: %+v", refreshed)
+	}
+	cached, err := e.Catalog(context.Background(), false)
+	if err != nil {
+		t.Fatalf("read refreshed cache: %v", err)
+	}
+	if len(cached.Entries) != 1 || cached.Entries[0].ID != "next.plugin" {
+		t.Fatalf("cache retained the superseded snapshot: %+v", cached)
+	}
+}
+
+// The wire-shaped fixture contains generic metadata this build does not
+// consume. It proves forward-compatible fields do not hide the manifest and
+// capability claims this core does verify.
+func TestAForwardCompatibleIndexDecodes(t *testing.T) {
 	published, err := os.ReadFile(filepath.Join("testdata", "marketplace-index.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	imp := stubImporter(t, stubFetch{officialCatalogURL: string(published)})
+	if !bytes.Contains(published, []byte(`"futurePublisherMetadata"`)) {
+		t.Fatal("the fixture no longer exercises a generic unknown field")
+	}
+	imp := stubImporter(t, stubFetch{catalogIndexURL: string(published)})
 
-	index, err := imp.catalog(context.Background(), officialCatalogURL)
+	index, err := imp.catalog(context.Background(), catalogIndexURL)
 	if err != nil {
-		t.Fatalf("the published first-party index did not decode: %v", err)
+		t.Fatalf("the forward-compatible index did not decode: %v", err)
 	}
 	if index.Metadata.ID == "" || len(index.Entries) == 0 {
 		t.Fatalf("decoded an empty catalog: %+v", index.Metadata)
@@ -459,50 +617,9 @@ func TestTheFirstPartyIndexAsPublishedDecodes(t *testing.T) {
 	}
 }
 
-// A document written by the build before HTTP/3 capture still opens.
-//
-// Renaming quic_fallback_protection to http3 made DisallowUnknownFields refuse
-// every deployed gateway's intercept.json at once -- and refusing it is a
-// warning, not a fatal, so the gateway came up resolving and forwarding with
-// interception silently absent. That is the worst shape a failure can have.
-//
-// The strictness is not relaxed. A typo in a hand-edited document must still be
-// refused; a key this program itself retired is not a typo.
-func TestADocumentFromBeforeTheHTTP3RenameStillOpens(t *testing.T) {
+func TestAnUnknownFieldIsRefused(t *testing.T) {
 	body := []byte(`{
-  "version": 6,
-  "execution_order": [],
-  "tls_cert": "/etc/5gpn/intercept/tls/fullchain.pem",
-  "tls_key": "/etc/5gpn/intercept/tls/privkey.pem",
-  "mitm": {"enabled": true, "http2": true, "quic_fallback_protection": true}
-}`)
-	cfg, err := decodeConfig(body)
-	if err != nil {
-		t.Fatalf("a pre-rename document was refused: %v", err)
-	}
-	if !cfg.MITM.Enabled || !cfg.MITM.HTTP2 {
-		t.Errorf("the operator's settings did not survive: %+v", cfg.MITM)
-	}
-	// Dropped, never mapped: an operator who had "fallback protection" on has
-	// not thereby asked for QUIC to be terminated here.
-	if cfg.MITM.HTTP3 {
-		t.Error("the retired flag was mapped onto http3 instead of being dropped")
-	}
-	// And it does not come back on the next write.
-	raw, err := json.Marshal(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(raw), "quic_fallback_protection") {
-		t.Errorf("the retired key was re-emitted: %s", raw)
-	}
-}
-
-// The strictness that made the rename dangerous is what catches a typo, so it
-// has to survive the fix.
-func TestAnUnknownFieldThatIsNotRetiredIsStillRefused(t *testing.T) {
-	body := []byte(`{
-  "version": 6,
+  "version": 7,
   "execution_order": [],
   "tls_cert": "/etc/5gpn/intercept/tls/fullchain.pem",
   "tls_key": "/etc/5gpn/intercept/tls/privkey.pem",
@@ -513,69 +630,68 @@ func TestAnUnknownFieldThatIsNotRetiredIsStillRefused(t *testing.T) {
 	}
 }
 
-// A document with nothing retired in it must be passed through untouched, or
-// every gateway's revision would move for no reason on first read.
-func TestAnOrdinaryDocumentIsNotRewritten(t *testing.T) {
-	body := []byte(`{"mitm": {"enabled": true}}`)
-	out, err := dropRetiredFields(body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(out) != string(body) {
-		t.Errorf("an ordinary document was rewritten:\n got %s\nwant %s", out, body)
-	}
-}
-
-// A document written before catalogs existed has no key at all. Seeding the
-// default there is what stops extension discovery from shipping dark on every
-// gateway that was already installed.
-func TestADocumentWithNoCatalogKeySeedsTheDefault(t *testing.T) {
+func TestRetiredQUICFallbackProtectionIsRefused(t *testing.T) {
 	body := []byte(`{
-  "version": 6,
+  "version": 7,
   "execution_order": [],
   "tls_cert": "/etc/5gpn/intercept/tls/fullchain.pem",
   "tls_key": "/etc/5gpn/intercept/tls/privkey.pem",
-  "mitm": {"enabled": false, "http2": true}
+  "mitm": {"enabled": true, "http2": true, "quic_fallback_protection": true}
 }`)
-	cfg, err := decodeConfig(body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(cfg.Catalogs) != 1 || cfg.Catalogs[0].ID != officialCatalogID {
-		t.Fatalf("an upgraded document did not get the default catalog: %+v", cfg.Catalogs)
+	if _, err := decodeConfig(body); err == nil {
+		t.Fatal("retired quic_fallback_protection key was accepted")
 	}
 }
 
-// An operator who removed every catalog decided something, and that decision
-// has to survive a restart. It is why the field is not omitempty: `[]` must
-// round-trip as distinct from an absent key.
-func TestAnExplicitlyEmptyCatalogListIsNotReseeded(t *testing.T) {
+// There is one Marketplace and it is compiled into the Core, so a document that
+// still carries the operator-configured source list is a document from before
+// that decision. It is refused rather than migrated: this project is
+// pre-release, and silently dropping a key an operator once used to point the
+// gateway somewhere would leave them believing a source they configured is
+// still being read.
+func TestRetiredCatalogSourcesAreRefused(t *testing.T) {
 	body := []byte(`{
-  "version": 6,
+  "version": 7,
   "execution_order": [],
   "tls_cert": "/etc/5gpn/intercept/tls/fullchain.pem",
   "tls_key": "/etc/5gpn/intercept/tls/privkey.pem",
-  "mitm": {"enabled": false, "http2": true},
+  "mitm": {"enabled": false, "http2": true, "http3": false},
+  "catalogs": [{"id": "io.5gpn.official", "url": "https://catalog.example.com/index.json", "enabled": true}]
+}`)
+	if _, err := decodeConfig(body); err == nil {
+		t.Fatal("retired catalogs key was accepted")
+	}
+	// Not even the emptied form, which is what a gateway that had removed every
+	// source would have persisted.
+	empty := []byte(`{
+  "version": 7,
+  "execution_order": [],
+  "tls_cert": "/etc/5gpn/intercept/tls/fullchain.pem",
+  "tls_key": "/etc/5gpn/intercept/tls/privkey.pem",
+  "mitm": {"enabled": false, "http2": true, "http3": false},
   "catalogs": []
 }`)
-	cfg, err := decodeConfig(body)
+	if _, err := decodeConfig(empty); err == nil {
+		t.Fatal("an empty retired catalogs key was accepted")
+	}
+}
+
+// A fresh gateway publishes no discovery state at all. The Marketplace URL is
+// compiled in, so there is nothing for the document to carry and nothing for a
+// management write to preserve.
+func TestFreshDocumentPersistsNoDiscoveryState(t *testing.T) {
+	raw, err := json.Marshal(DefaultDocument())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cfg.Catalogs) != 0 {
-		t.Fatalf("an emptied catalog list was re-seeded: %+v", cfg.Catalogs)
-	}
-	raw, err := json.Marshal(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(raw), `"catalogs":[]`) {
-		t.Errorf("an empty list did not survive the write: %s", raw)
+	if strings.Contains(string(raw), "catalog") {
+		t.Fatalf("fresh document published discovery state: %s", raw)
 	}
 }
 
 // installFromCatalog is the setup the update tests share: an extension already
-// installed from some other URL, disabled, ready to be moved onto a catalog.
+// installed from some other URL, disabled, ready to be moved onto the
+// Marketplace.
 func installFromCatalog(t *testing.T, e *Engine, sourceURL string) string {
 	t.Helper()
 	_, revision, err := e.Install(context.Background(), e.Revision(), InstallRequest{
@@ -607,9 +723,9 @@ func mustImport(t *testing.T, sourceURL string) Module {
 func TestACatalogUpdateMovesTheExtensionsSource(t *testing.T) {
 	const oldURL = "https://elsewhere.example.com/example.yaml"
 	stubImporter(t, stubFetch{
-		catalogIndexURL:    catalogIndexJSON(t, honestCapabilities, ""),
-		catalogManifestURL: validManifest,
-		oldURL:             validManifest,
+		officialCatalogIndexURL: catalogIndexJSON(t, honestCapabilities, ""),
+		catalogManifestURL:      validManifest,
+		oldURL:                  validManifest,
 	})
 	e := catalogTestEngine(t)
 	revision := installFromCatalog(t, e, oldURL)
@@ -620,7 +736,7 @@ func TestACatalogUpdateMovesTheExtensionsSource(t *testing.T) {
 	}
 
 	digest := SnapshotDigest(mustImport(t, catalogManifestURL))
-	if _, _, err := e.ApplyCatalogUpdate(context.Background(), revision, "io.5gpn.official", "example.plugin", digest); err != nil {
+	if _, _, err := e.ApplyCatalogUpdate(context.Background(), revision, "example.plugin", catalogManifestURL, digest); err != nil {
 		t.Fatalf("ApplyCatalogUpdate: %v", err)
 	}
 	after, _ := e.ReadDocument()
@@ -629,12 +745,135 @@ func TestACatalogUpdateMovesTheExtensionsSource(t *testing.T) {
 	}
 }
 
+func TestACatalogUpdateBindsTheReviewedManifestURL(t *testing.T) {
+	const (
+		oldURL = "https://elsewhere.example.com/example.yaml"
+		newURL = "https://catalog.example.com/repointed.yaml"
+	)
+	served := stubFetch{
+		officialCatalogIndexURL: catalogIndexJSON(t, honestCapabilities, ""),
+		catalogManifestURL:      validManifest,
+		newURL:                  validManifest,
+		oldURL:                  validManifest,
+	}
+	stubImporter(t, served)
+	e := catalogTestEngine(t)
+	revision := installFromCatalog(t, e, oldURL)
+	candidate, reviewedURL, reviewRevision, err := e.ReviewCatalogEntryView(
+		context.Background(), "example.plugin",
+	)
+	if err != nil {
+		t.Fatalf("ReviewCatalogEntryView: %v", err)
+	}
+	if reviewRevision != revision || reviewedURL != catalogManifestURL {
+		t.Fatalf("review returned revision %q URL %q, want %q %q", reviewRevision, reviewedURL, revision, catalogManifestURL)
+	}
+
+	served[officialCatalogIndexURL] = strings.Replace(served[officialCatalogIndexURL], catalogManifestURL, newURL, 1)
+	if _, err := e.Catalog(context.Background(), true); err != nil {
+		t.Fatalf("refresh changed catalog: %v", err)
+	}
+	_, _, err = e.ApplyCatalogUpdate(
+		context.Background(), reviewRevision, "example.plugin", reviewedURL, candidate.Digest,
+	)
+	if !errors.Is(err, ErrReviewConflict) {
+		t.Fatalf("ApplyCatalogUpdate error = %v, want review conflict", err)
+	}
+	after, afterRevision := e.ReadDocument()
+	if afterRevision != revision || after.Modules[0].Source.URL != oldURL {
+		t.Fatalf("stale review changed revision/source to %q/%q", afterRevision, after.Modules[0].Source.URL)
+	}
+}
+
+func TestACatalogRedirectKeepsTheReviewedEntryURLAuthoritative(t *testing.T) {
+	const (
+		oldURL   = "https://elsewhere.example.com/example.yaml"
+		finalURL = "https://cdn.example.com/example.yaml"
+	)
+	served := stubFetch{
+		officialCatalogIndexURL: catalogIndexJSON(t, honestCapabilities, ""),
+		finalURL:                validManifest,
+		oldURL:                  validManifest,
+	}
+	stubImporterTransport(t, catalogRedirectTransport{
+		served: served,
+		from:   catalogManifestURL,
+		to:     finalURL,
+	})
+	e := catalogTestEngine(t)
+	revision := installFromCatalog(t, e, oldURL)
+	candidate, reviewedURL, reviewRevision, err := e.ReviewCatalogEntryView(
+		context.Background(), "example.plugin",
+	)
+	if err != nil {
+		t.Fatalf("ReviewCatalogEntryView: %v", err)
+	}
+	if reviewedURL != catalogManifestURL {
+		t.Fatalf("reviewed URL = %q, want selected entry URL %q", reviewedURL, catalogManifestURL)
+	}
+	if candidate.Detail.SourceURL != finalURL {
+		t.Fatalf("candidate source URL = %q, want redirect target %q", candidate.Detail.SourceURL, finalURL)
+	}
+	if _, _, err := e.ApplyCatalogUpdate(
+		context.Background(), reviewRevision, "example.plugin",
+		candidate.Detail.SourceURL, candidate.Digest,
+	); !errors.Is(err, ErrReviewConflict) {
+		t.Fatalf("redirect target apply error = %v, want review conflict", err)
+	}
+	if current := e.Revision(); current != revision {
+		t.Fatalf("wrong reviewed URL changed revision to %q, want %q", current, revision)
+	}
+	if _, _, err := e.ApplyCatalogUpdate(
+		context.Background(), reviewRevision, "example.plugin",
+		reviewedURL, candidate.Digest,
+	); err != nil {
+		t.Fatalf("apply with reviewed entry URL: %v", err)
+	}
+}
+
+func TestACatalogUpdateTreatsARemovedReviewedEntryAsConflict(t *testing.T) {
+	const oldURL = "https://elsewhere.example.com/example.yaml"
+	served := stubFetch{
+		officialCatalogIndexURL: catalogIndexJSON(t, honestCapabilities, ""),
+		catalogManifestURL:      validManifest,
+		oldURL:                  validManifest,
+	}
+	stubImporter(t, served)
+	e := catalogTestEngine(t)
+	revision := installFromCatalog(t, e, oldURL)
+	candidate, reviewedURL, reviewRevision, err := e.ReviewCatalogEntryView(
+		context.Background(), "example.plugin",
+	)
+	if err != nil {
+		t.Fatalf("ReviewCatalogEntryView: %v", err)
+	}
+	served[officialCatalogIndexURL] = `{
+  "apiVersion": "5gpn.io/marketplace/v1",
+  "kind": "ExtensionMarketplace",
+  "metadata": {"id": "io.5gpn.official", "name": "Official", "homepage": "https://example.com"},
+  "entries": []
+}`
+	if _, err := e.Catalog(context.Background(), true); err != nil {
+		t.Fatalf("refresh removed catalog entry: %v", err)
+	}
+	_, _, err = e.ApplyCatalogUpdate(
+		context.Background(), reviewRevision, "example.plugin", reviewedURL, candidate.Digest,
+	)
+	if !errors.Is(err, ErrReviewConflict) {
+		t.Fatalf("ApplyCatalogUpdate error = %v, want review conflict", err)
+	}
+	after, afterRevision := e.ReadDocument()
+	if afterRevision != revision || after.Modules[0].Source.URL != oldURL {
+		t.Fatalf("removed entry changed revision/source to %q/%q", afterRevision, after.Modules[0].Source.URL)
+	}
+}
+
 // Catalog updates use the same immutable-snapshot handoff as ordinary updates,
 // so an enabled extension remains enabled across the replacement.
 func TestACatalogUpdateKeepsAnEnabledExtensionEnabled(t *testing.T) {
 	stubImporter(t, stubFetch{
-		catalogIndexURL:    catalogIndexJSON(t, honestCapabilities, ""),
-		catalogManifestURL: validManifest,
+		officialCatalogIndexURL: catalogIndexJSON(t, honestCapabilities, ""),
+		catalogManifestURL:      validManifest,
 	})
 	e := catalogTestEngine(t)
 	revision := installFromCatalog(t, e, catalogManifestURL)
@@ -649,7 +888,7 @@ func TestACatalogUpdateKeepsAnEnabledExtensionEnabled(t *testing.T) {
 	}
 
 	digest := SnapshotDigest(mustImport(t, catalogManifestURL))
-	_, _, err = e.ApplyCatalogUpdate(context.Background(), revision, "io.5gpn.official", "example.plugin", digest)
+	_, _, err = e.ApplyCatalogUpdate(context.Background(), revision, "example.plugin", catalogManifestURL, digest)
 	if err != nil {
 		t.Fatalf("enabled catalog update: %v", err)
 	}
@@ -668,16 +907,19 @@ func TestACatalogUpdateKeepsAnEnabledExtensionEnabled(t *testing.T) {
 func TestACatalogUpdateStillChecksWhatTheEntryAdvertised(t *testing.T) {
 	understated := strings.Replace(honestCapabilities, `"network": true`, `"network": false`, 1)
 	stubImporter(t, stubFetch{
-		catalogIndexURL:    catalogIndexJSON(t, understated, ""),
-		catalogManifestURL: validManifest,
+		officialCatalogIndexURL: catalogIndexJSON(t, understated, ""),
+		catalogManifestURL:      validManifest,
 	})
 	e := catalogTestEngine(t)
 	revision := installFromCatalog(t, e, catalogManifestURL)
 
 	digest := SnapshotDigest(mustImport(t, catalogManifestURL))
-	_, _, err := e.ApplyCatalogUpdate(context.Background(), revision, "io.5gpn.official", "example.plugin", digest)
+	_, _, err := e.ApplyCatalogUpdate(context.Background(), revision, "example.plugin", catalogManifestURL, digest)
 	if err == nil {
 		t.Fatal("an entry that understates the manifest updated anyway")
+	}
+	if !errors.Is(err, ErrReviewConflict) {
+		t.Errorf("apply error = %v, want review conflict", err)
 	}
 	if !strings.Contains(err.Error(), "network grant") {
 		t.Errorf("the refusal does not name what diverged: %v", err)
@@ -688,16 +930,20 @@ func TestACatalogUpdateStillChecksWhatTheEntryAdvertised(t *testing.T) {
 // catalog path must not become a way to skip the confirmation.
 func TestACatalogUpdateStillRequiresTheReviewedDigest(t *testing.T) {
 	stubImporter(t, stubFetch{
-		catalogIndexURL:    catalogIndexJSON(t, honestCapabilities, ""),
-		catalogManifestURL: validManifest,
+		officialCatalogIndexURL: catalogIndexJSON(t, honestCapabilities, ""),
+		catalogManifestURL:      validManifest,
 	})
 	e := catalogTestEngine(t)
 	revision := installFromCatalog(t, e, catalogManifestURL)
+	digest := SnapshotDigest(mustImport(t, catalogManifestURL))
 
-	if _, _, err := e.ApplyCatalogUpdate(context.Background(), revision, "io.5gpn.official", "example.plugin", ""); err == nil {
+	if _, _, err := e.ApplyCatalogUpdate(context.Background(), revision, "example.plugin", "", digest); !errors.Is(err, ErrInvalidRequest) {
+		t.Errorf("an update without the reviewed URL returned %v, want invalid request", err)
+	}
+	if _, _, err := e.ApplyCatalogUpdate(context.Background(), revision, "example.plugin", catalogManifestURL, ""); err == nil {
 		t.Error("an update with no digest was applied")
 	}
-	if _, _, err := e.ApplyCatalogUpdate(context.Background(), revision, "io.5gpn.official", "example.plugin", strings.Repeat("b", 64)); err == nil {
+	if _, _, err := e.ApplyCatalogUpdate(context.Background(), revision, "example.plugin", catalogManifestURL, strings.Repeat("b", 64)); err == nil {
 		t.Error("an update quoting the wrong digest was applied")
 	}
 }
@@ -707,9 +953,9 @@ func TestACatalogUpdateStillRequiresTheReviewedDigest(t *testing.T) {
 func TestCheckUpdateStillReadsOnlyTheInstalledSource(t *testing.T) {
 	const oldURL = "https://elsewhere.example.com/example.yaml"
 	stubImporter(t, stubFetch{
-		catalogIndexURL:    catalogIndexJSON(t, honestCapabilities, ""),
-		catalogManifestURL: validManifest,
-		oldURL:             validManifest,
+		officialCatalogIndexURL: catalogIndexJSON(t, honestCapabilities, ""),
+		catalogManifestURL:      validManifest,
+		oldURL:                  validManifest,
 	})
 	e := catalogTestEngine(t)
 	installFromCatalog(t, e, oldURL)
