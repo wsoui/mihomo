@@ -26,9 +26,8 @@ This replaces the initial ADR's incomplete field allowlist approach:
 1. `/run/5gpn` is **root:fivegpn 0750**, socket **root:fivegpn 0660**. A root
    0700 parent prevents service traversal and is not a viable alternative.
 2. Fallback UI retains its existing `group` field spelling but means a **real
-   leaf proxy**, not a proxy group. DIRECT is discussed precisely below: the
-   actual current backend rejects it, despite the parent describing desired
-   leaf/DIRECT semantics. Do not silently accept selectors or change the API.
+   leaf proxy**, not a proxy group. The historical contract remains leaf-only;
+   DIRECT is not added by this design, and selectors/groups are never accepted.
 3. Full single-node YAML and credentials in an already authorized `NodeView.Config`
    remain available. Credentials are not themselves a privileged operation.
    Logs/errors/metrics still redact secrets; normal authorized API responses
@@ -196,14 +195,12 @@ compatibility conflict; no silent edits or fake success.
   fallback, URLTest, load-balance, relay, REJECT, DNS, PASS or GLOBAL. Only the
   last MATCH target changes; guards and all other rule fields remain equal.
 
-**DIRECT discrepancy, verified not guessed:** `5gpn/api/fallback.go` currently
+**DIRECT behavior, verified not guessed:** `5gpn/api/fallback.go` currently
 sets `isFallbackGroupAvailable=tunnel.IsClientRouteProxy`; `publishEgressProxyNames`
 excludes `name==DIRECT`, and `clientRouteProxySelectable` excludes `C.Direct`.
-Therefore exact `6d238fc` backend fallback PUT rejects DIRECT. Parent describes
-leaf/DIRECT as the product intent. Recommendation: retain the wire/API spelling,
-explicitly add the narrow DIRECT case if parent confirms that intended correction;
-never add groups. Until confirmed, implementation must not claim DIRECT already
-worked. Provider-generated leaves may appear in live leaf catalog; worker must
+Therefore exact `6d238fc` backend fallback PUT rejects DIRECT. This ADR keeps
+the historical leaf-only contract and adds no DIRECT behavior. Provider-generated
+leaves may appear in live leaf catalog; worker must
 validate an exact immutable runtime catalog snapshot/revision or reject stale
 membership. Root checks target is a bounded scalar and worker approves its class;
 no root provider initialization or network to discover dynamic targets. A catalog
@@ -379,22 +376,43 @@ functionality. Unsupported runtime-only assets can yield validation/reload error
 rather than disappearing from saved YAML. No invented ban on every `path` key:
 WebSocket URL paths are not host paths.
 
-### Subsequent privileged consumers: concrete blocker outside broker code
+### Subsequent privileged consumers: target 0.0.86 inventory and lock coverage
 
-Reviewed installer checkout `/root/.openclaw/workspace/tmp/5gpn-moooyo/install.sh`
-(the evidence checkout, NOT a production-state assertion):
+The corrected target is the **0.0.86 evidence checkout**
+`/root/.openclaw/workspace/tmp/5gpn-review-evidence-20261220/5gpn-head/install.sh`
+(`sha256=f1571d70a416dad127b71c37955b48de28321d24e371c4dee34fd20ab67e9777`,
+evidence checkout HEAD `5060f0e70a4a0e5b8ff9b7c630e374a39c95878a`). This is an
+evidence artifact, not a production-state assertion.
 
-- Lines ~3573 existing-config artifact preflight invokes staged `mihomo -t` on
-  operator config as root; ~4250 preservation check and ~4305 reset-candidate
-  check similarly invoke full parser without privilege drop.
-- Root TUI ~5019/5033/5081 invokes existing `5gpn-nodes import/delete`; current
-  Store validation runs full parser. Even a later root deletion can interpret
-  an opaque node previously saved via Web. A shared flock alone does not fix it.
-- Source also contains existing-config owner rewrite near ~4254; preserving the
-  root-owned contract requires coordinated installer correction, not broker
-  compensating `chown` after every request. No installer edits made here.
+- `mihomo -t` runs the full parser at seed line **4390**, existing-config line
+  **4399**, preservation line **5190**, and reset candidate line **5243**. These
+  are root installer paths and can interpret a service-influenced proxy field.
+- Node list is at **5361**. Root TUI import dry-run/write are **6012/6026**;
+  delete is **6074**. The current Store validation behind these calls invokes
+  full parser logic. A later root delete can therefore interpret an opaque node
+  previously saved through Web.
+- The installer does have real lock coverage: `/run/5gpn/install.lock` is
+  acquired by `run_management_with_install_lock` (wrapper around the TUI node
+  actions) and by install/configure transactions. The node Store has a separate
+  `config.yaml.5gpn-nodes.lock`; installer preparation identifies it at **7858**,
+  and configure validates/acquires it at **9308/9317**. These locks are useful
+  and must be preserved; this ADR does **not** claim that the target has no
+  locking.
+- The sufficiency question remains concrete: direct `5gpn-nodes` CLI calls use
+  the Store lock but do not inherently acquire `/run/5gpn/install.lock`, while
+  full installer publication writes `config.yaml` under the installer lock and
+  does not inherently acquire the Store lock. Configure's nested lock path is
+  stronger than either standalone path, but all writer combinations and lock
+  ordering still need proof. A future implementation must either make every
+  writer use one shared transaction lock/library, or establish and test a
+  deadlock-free lock ordering plus mutual exclusion for every config writer.
+- Existing-config owner rewrite remains present in the target installer; it is
+  another coordinated migration concern. No installer edits were made here.
 
-Thus **AST-only broker + unchanged root installer/CLI is unsafe as a system**.
+Thus **AST-only broker + unchanged target root installer/CLI remains unsafe as a
+system**, despite its existing lock defenses. The issue is both full-parser
+authority and whether split locks cover every writer combination, not absence of
+all locks.
 Required minimal implementation scope (after approval): route every managed
 config semantic check to the same non-root worker or execute it with equivalent
 sandbox; leave root metadata/AST checks in root; make all writers share lock/CAS;
@@ -572,11 +590,10 @@ Only these two product/operator decisions are left open:
    If declined, the result is explicitly "no safe preserved Web-write deployment"
    under the unchanged root consumers; do not silently remove full YAML or the
    authorized secret view.
-2. Confirm whether the existing fallback contract should remain current
-   **leaf-only** or receive the narrow, explicit DIRECT correction. In either
-   choice, selector/groups are not valid targets and the JSON `group` field is
-   not renamed. Current source rejects DIRECT; the ADR does not choose for the
-   operator.
+2. No fallback product decision is open in this ADR: retain the historical
+   **leaf-only** contract, reject DIRECT/selectors/groups, and keep the JSON
+   `group` field. DNS DIRECT is a separate already-approved routing behavior and
+   does not authorize a fallback API change.
 
 The validator unit/process, reverse-channel peercred, offline/structural
 validation scope, syntax/resource caps, backup policy, and alias/merge fail-
