@@ -1,6 +1,6 @@
 # ADR: typed root persistence broker with unprivileged node validation
 
-- Status: **DESIGN ONLY, revision 3; bounded final design pending independent review**
+- Status: **DESIGN ONLY, revision 4; incorporates parent-relayed conditional architecture review (§9), not implementation approval**
 - Date: 2026-12-21 (initial proposal 2026-12-20)
 - Implementation base: `6d238fc4529b92f4381f3ec6909481a7df63f5ef`
 - Initial ADR commit: `d7433df58680508bfaa389bb81fa6f6a160765e7`
@@ -186,8 +186,11 @@ compatibility conflict; no silent edits or fake success.
   changes and constructs its own candidate. Top-level import wrapper may have
   `proxies` as current importer accepts; other keys cannot become config edits.
 - `nodes.update {revision,name,content}` -> **full single-node YAML**, not a
-  reduced DTO. Preserve current rename, duplicate-name, membership and dependency
-  behavior. No request-supplied whole config/candidate trusted as write authority.
+  reduced DTO. The replacement name must exactly equal the requested existing
+  name, as `nodes/store.go:392-398` already requires; rename is rejected. Replace
+  only that node mapping; all membership and other nodes remain unchanged.
+  Preserve duplicate-name and dependency checks. No request-supplied whole
+  config/candidate is trusted as write authority.
 - `nodes.delete {revision,name}` -> exact named deletion with conservative
   known reference checking; no generic patch.
 - `fallback.get {}` / `fallback.set {revision,group}` -> keep existing field
@@ -222,16 +225,24 @@ Root owns the baseline, transformation and final bytes, not a worker-produced
 whole config. Root uses YAML **syntax nodes only**, no `Decode` into structs with
 custom unmarshalling. Bounds/duplicates/tags/references checked before descent.
 
-For baseline B and candidate C under exact revision CAS, define protected
-projection P = all top-level entries except `proxies`, plus all `proxy-groups`
-fields except exact `name: Proxies` group's `proxies` scalar-name sequence;
-for fallback only the target field of the last MATCH scalar is exempted.
-No operator can choose this projection. Each operation uses a narrower delta:
+For baseline B and candidate C under exact revision CAS, protected projection P
+starts with every top-level subtree except the two entire entries
+`proxies` and `proxy-groups`. Add per-group protection: group count/order, names
+and all group fields are identical, except that import/delete may change only
+the scalar-name sequence at the unique exact `name: Proxies` group's `proxies`
+field (`Proxies.proxies`). All other groups and fields remain identical. For
+fallback only, additionally exempt the adapter token of the exact last MATCH
+scalar from the otherwise protected rules subtree; every other token is equal.
+Missing/ambiguous target structure is rejected, never guessed. No operator can
+choose this projection. Each operation applies the narrower exact delta:
 
-- Import: append validated nodes and unique new names to `Proxies` membership;
-  old nodes identical. Update: replace exactly one selected node, preserve every
-  other node, update only mechanically required membership name on rename.
-  Delete: remove exactly that node and its member name, no other changes.
+- Import: append validated nodes and mechanically append only their unique new
+  names at exact `Proxies.proxies`; old nodes/member order remain identical.
+- Update: replace exactly one same-name node mapping; reject rename. Every other
+  node and the entire `proxy-groups` subtree, including membership, are identical.
+- Delete: remove exactly the selected node and mechanically remove only its exact
+  member name at `Proxies.proxies`; retain all other node/member order and fields.
+  No general membership editor or group creation/reordering is authorized.
 - Fallback: proxies/groups identical; root locates last MATCH itself and replaces
   its adapter token only, preserving other tokens. Existing transform rewrites
   `MATCH,<target>`; do not silently discard extra tokens if present: preserve
@@ -256,8 +267,8 @@ surface; fixed budgets, memory/CPU limits and fuzzing are mandatory.
 
 Reference policy is separate from privileged side effects. Preserve `dialer-proxy`
 and supported provider/group references; semantic worker validates known refs,
-cycles and rename/delete integrity across the full read-only snapshot, without
-fetching providers. Root performs known purely structural checks too. Unknown
+cycles and same-name update/delete integrity across the full read-only snapshot,
+without fetching providers. Root performs known purely structural checks too. Unknown
 fields may contain references invisible to today's dialect; retaining them is
 possible but proving arbitrary unknown reference semantics is not. Keep current
 pinned-dialect behavior; do not promise exhaustive future reference validation.
@@ -350,11 +361,21 @@ Offline node constructors may spawn internal goroutines or attempt I/O: sandbox
 must deny side effects, close adapters, kill bounded worker on timeout; persistent
 worker caches/globals are not carried across validation requests (one worker
 lifetime per bounded transaction is preferred, using systemd instance policy
-reviewed for resource limits). If existing constructors need writes/network to
-validate an otherwise legitimate option, do NOT widen privileges. Add a pure
-schema/reference validation path for that case, defer environment-dependent
-checks to unprivileged runtime apply and report `validation_scope=structural`.
-This preserves fields but cannot promise fully working connectivity pre-save.
+reviewed for resource limits). For known current-dialect environment dependencies
+(network, writes, or assets outside the approved RO view), choose an implemented
+pure schema/reference path
+**before invoking a constructor or attempting its prohibited syscall**. Return
+an explicit `validation_scope=structural` verdict bound to exact baseline/input/
+normalized-node bytes and hashes, operation and dialect/build identity; root
+recomputes the bindings and allowed AST delta as for any other verdict. Only
+environment-dependent checks are deferred to ordinary unprivileged runtime apply.
+Do NOT widen privileges, strip fields, or catch an arbitrary sandbox error and
+retry/degrade it into success. Any attempted denied syscall, sandbox failure,
+crash, timeout, disconnect, invalid verdict or hash/build mismatch aborts with no
+commit; it can never synthesize a structural verdict. If the selected pure path
+is not implemented or cannot validate the known schema/references, report an
+explicit implementation/compatibility blocker, not acceptance or full accepted-
+set coverage. Structural scope preserves field data, not a connectivity guarantee.
 
 ## 7. Parser / path / side-effect audit (source findings, not execution proof)
 
@@ -385,19 +406,24 @@ evidence checkout HEAD `5060f0e70a4a0e5b8ff9b7c630e374a39c95878a`). This is an
 evidence artifact, not a production-state assertion.
 
 - `mihomo -t` runs the full parser at seed line **4390**, existing-config line
-  **4399**, preservation line **5190**, and reset candidate line **5243**. These
-  are root installer paths and can interpret a service-influenced proxy field.
+  **4399**, preservation line **5190**, reset candidate line **5243**, and
+  `configure_validate_operator_config` line **9264** (also reached by configure
+  revalidation under its node lock). These are root installer paths and can
+  interpret a service-influenced proxy field.
 - Node list is at **5361**. Root TUI import dry-run/write are **6012/6026**;
-  delete is **6074**. The current Store validation behind these calls invokes
-  full parser logic. A later root delete can therefore interpret an opaque node
+  delete is **6074**. Store validation behind the mutating node calls invokes
+  full parser logic (listing is inventoried separately, not claimed to construct
+  adapters). A later root delete can therefore interpret an opaque node
   previously saved through Web.
 - The installer does have real lock coverage: `/run/5gpn/install.lock` is
   acquired by `run_management_with_install_lock` (wrapper around the TUI node
   actions) and by install/configure transactions. The node Store has a separate
   `config.yaml.5gpn-nodes.lock`; installer preparation identifies it at **7858**,
-  and configure validates/acquires it at **9308/9317**. These locks are useful
-  and must be preserved; this ADR does **not** claim that the target has no
-  locking.
+  configure safety/acquire functions start at **9307/9316**, and the actual
+  node-lock `flock` is **9345**, with inode checks before/after. Configure calls
+  acquire/release at **11400/11416**, while already under installer management
+  locking. These locks are useful and must be preserved; this ADR does **not**
+  claim that the target has no locking.
 - The sufficiency question remains concrete: direct `5gpn-nodes` CLI calls use
   the Store lock but do not inherently acquire `/run/5gpn/install.lock`, while
   full installer publication writes `config.yaml` under the installer lock and
@@ -420,12 +446,21 @@ never root `-t` arbitrary service-influenced proxy values. Source audit must cov
 configguard and packaged root scripts, not just this checkout's grep results.
 Unknown unsurveyed consumers are an explicit release gate.
 
-User decision if this scope is refused: either accept documented restriction of
-path-/side-effect-capable proxy dialect (compatibility loss, not recommended), or
-choose a larger immutable-base/overlay redesign with safe consumers, or accept
-no safe preserved Web-write deployment under the unchanged root consumers. Do
-not claim the current requirements are satisfied by silently removing full YAML
-editing/secret view. **No such product reduction is selected by this ADR.**
+This coordinated scope is necessary ordinary safety work for retained CRUD,
+not another product questionnaire. It still needs explicit parent authorization
+for the separate implementation stage after review; no implementation authority
+is granted here. Without it, preserved Web writes cannot safely ship under the
+unchanged root consumers. Full YAML editing/secret view must not be removed as
+a workaround. **No product reduction is selected by this ADR.**
+
+The independent review report
+`/root/.openclaw/workspace/tmp/5gpn-writer-independent-review.md` §9 conditionally
+accepts the architecture, not implementation or deployment. Its old installer
+path/line inventory in §9.4A is historical evidence, superseded for this target
+by the SHA-pinned inventory above. Its §9.5 questions are resolved in scope here:
+coordinated safety fixes are necessary later implementation work, and fallback
+remains historical leaf-only with no DIRECT change. The review itself is not
+rewritten or represented as approval of these later edits.
 
 ## 8. Files, transaction and root inspector contract
 
@@ -559,10 +594,17 @@ These are future test requirements, **not tests executed by this docs change**.
 6. Worker: assert UID/GID/groups/caps/NNP before input, RO minimal mounts, no host
    secrets/unrelated sockets/broker endpoint; no INET/NETLINK/exec/write even when
    constructor requests them. Kill/hang/malformed verdict/hash substitution/
-   build mismatch -> no root commit. Worker isolated lifecycle and cgroup limits.
-7. References: node rename/delete against dialer-proxy/nested proxy/group/provider
+   build mismatch -> no root commit. Known environment dependency must select
+   pure schema/reference before any prohibited syscall; bound explicit structural
+   verdict may commit only after root delta/CAS checks. Inject arbitrary sandbox
+   denial/timeout and assert no downgrade/retry-to-success. Missing pure path is
+   explicit blocker. Worker isolated lifecycle and cgroup limits.
+7. References: same-name update/delete against dialer-proxy/nested proxy/group/provider
    dependencies and static rules; cycles/stale live catalog rejected without
-   fetching anything. Unknown pinned-dialect field retained, future dialect
+   fetching anything. Rename is rejected with bytes/revision unchanged; update
+   membership is identical. Import/delete may only mechanically append/remove
+   exact names at `Proxies.proxies`; all other group fields/order stay equal.
+   Unknown pinned-dialect field retained, future dialect
    mismatch blocks upgrade pending audit rather than asserting universal safety.
 8. File safety: symlink/hardlink/FIFO/device, unsafe owner/mode/group/ACL, ancestor
    swap, service-created lock/temp/backup, sticky/setgid change, inode race;
