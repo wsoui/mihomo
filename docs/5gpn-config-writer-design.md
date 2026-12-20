@@ -1,6 +1,6 @@
 # ADR: typed root persistence broker with unprivileged node validation
 
-- Status: **DESIGN ONLY, revision 2; independent review required before implementation**
+- Status: **DESIGN ONLY, revision 3; bounded final design pending independent review**
 - Date: 2026-12-21 (initial proposal 2026-12-20)
 - Implementation base: `6d238fc4529b92f4381f3ec6909481a7df63f5ef`
 - Initial ADR commit: `d7433df58680508bfaa389bb81fa6f6a160765e7`
@@ -41,6 +41,37 @@ consumers obey the same boundary. Current source has subsequent root CLI and
 installer full-parse paths that violate this condition. That is a concrete
 cross-lane implementation prerequisite, not a reason for an indefinite field
 allowlist exercise. Without fixing those paths, the broker is NOT safe to ship.
+
+### Final implementation boundary
+
+This is the smallest implementation that can satisfy the retained Web contract;
+it is not a new general-purpose configuration framework:
+
+1. **Root broker:** one fixed AF_UNIX server, one closed request union, one
+   fixed config tree, one shared transaction library. It parses only bounded
+   plain YAML syntax into `yaml.Node`, performs the operation-specific AST
+   transform and protected-delta proof, and owns the durable rename. It never
+   constructs a proxy, provider, rule, TLS key pair or full mihomo config.
+2. **Validator:** one fixed systemd-managed `fivegpn-validator` process, exact
+   non-root UID, read-only minimal image/assets, no IP networking, no unrelated
+   Unix sockets, no writes or child processes. It receives bytes, not paths,
+   and performs the existing protocol/dialect semantic checks in that sandbox.
+   A validator verdict is advisory until the root broker recomputes the bound
+   hashes and AST delta.
+3. **Runtime:** the ordinary `fivegpn` process remains the only process that
+   applies the saved configuration. It reports live/reload state separately;
+   the broker never reloads, restarts, executes or grants a command.
+
+The transaction holds the root lock from the post-lock read through validator
+verdict, candidate recheck and publication. A validator timeout, disconnect,
+hash/build mismatch or side-effect denial aborts without a write. No second
+root parser is introduced to compensate for an incomplete validator. The
+implementation may add pure schema/reference checks to the validator, but may
+not widen either process's authority to make an existing constructor pass.
+
+Migration planning is intentionally out of this ADR. The separately reviewed
+offline migration planner owns that artifact; this document only states the
+writer/validator boundary that a future migration must satisfy.
 
 ## 2. Existing solutions preflight / reusable pieces
 
@@ -271,7 +302,7 @@ capability launcher would be needed; do not build that implicitly.
 
 Internal reverse-connect socket `/run/5gpn-config-validator/validate.sock`:
 parent root:fivegpn-validator0750, listener root:fivegpn-validator0660, no daemon
-access. **Root broker/systemd owns the listening endpoint; worker connects out.**
+access. **The root broker owns the listening endpoint; the worker connects out.**
 Broker on accept checks exact validator UID via kernel SO_PEERCRED; worker on
 connect checks peer UID0. Isolated temporary-socket probe on 2026-12-21 with
 root listener and client UID/GID65534, supplementary groups cleared, observed
@@ -285,12 +316,12 @@ a group-only trust rule. Compromised daemon cannot impersonate the validator.
 
 Systemd starts the fixed non-root validator (not on arbitrary caller command);
 it connects to the reverse listener, accepts one job, returns one bounded verdict
-and exits. Bounded Restart=always/RestartSec/StartLimit policy supplies a fresh
-worker; broker waits only within its deadline and otherwise fails closed. Start
-broker listener before worker via explicit unit dependencies. Idle worker waits
-without exiting; restart backoff/limits are sized for the advertised request
-rate. No infinite restart storm or persistent warm globals; resource accounting
-includes restarts. Verify both peercred directions on actual Linux before ship.
+and exits. The broker owns the listener lifecycle; systemd orders the validator
+after the broker listener is available, and a bounded restart/backoff policy
+starts a fresh worker per job. The broker waits only within its deadline and
+otherwise fails closed. There is no persistent warm parser state or infinite
+restart storm; resource accounting includes restarts. Verify both peercred
+directions on actual Linux before ship.
 This is not a generic root exec or systemd-control RPC.
 
 Worker identity and sandbox established **before any candidate parsing**:
@@ -526,27 +557,34 @@ These are future test requirements, **not tests executed by this docs change**.
     absent -> no direct-writer fallback; exact systemd units `verify`/sandbox
     tests on supported distro; install/rollback in disposable environment first.
 
-## 12. Review choices and bounded remaining decisions
+## 12. Two human decisions; implementation gates are not open-ended design work
 
 **Recommended implementable architecture:** root inert AST+secure transaction;
 independent non-root systemd worker; full node dialect/secret view preserved;
 all later root consumers moved to non-root semantic validation; fixed API and
 per-op legacy revision formats; save and live separate. No generic root executor.
 
-Required parent decisions before implementation approval:
+Only these two product/operator decisions are left open:
 
 1. Authorize coordinated installer/root CLI changes **in a later implementation
    scope** (not here). Without that, retained arbitrary proxy YAML plus later
    root full parsing is a demonstrated trust-boundary conflict.
-2. Confirm DIRECT as an explicit intended backend correction; current source is
-   leaf-only. Never substitute groups because the field is called `group`.
-3. Accept extra isolated validator unit/process and offline/structural validation
-   when external assets/network are needed. Fully proving remote connectivity
-   offline is impossible; don't promise otherwise. Literal forked child would
-   need a separately reviewed launcher instead of this existing systemd pattern.
-4. Approve specific syntax/resource caps and backup policy after compatibility
-   fixtures; accept failing closed for cross-scope YAML aliases/merges, never
-   silent flatten/drop. No need to decide blanket bans on credentials.
+   If declined, the result is explicitly "no safe preserved Web-write deployment"
+   under the unchanged root consumers; do not silently remove full YAML or the
+   authorized secret view.
+2. Confirm whether the existing fallback contract should remain current
+   **leaf-only** or receive the narrow, explicit DIRECT correction. In either
+   choice, selector/groups are not valid targets and the JSON `group` field is
+   not renamed. Current source rejects DIRECT; the ADR does not choose for the
+   operator.
+
+The validator unit/process, reverse-channel peercred, offline/structural
+validation scope, syntax/resource caps, backup policy, and alias/merge fail-
+closed behavior are the recommended implementation boundary and release gates,
+not additional product choices or reasons to keep redrafting. Compatibility
+fixtures may tune numeric limits, but cannot silently strip fields or broaden
+root authority. No blanket credential ban is proposed. Migration planning is
+owned by the separately reviewed offline planner and is not duplicated here.
 
 Reverse-channel peercred verification, full packaged root-consumer inventory,
 and isolation tests remain implementation proof gates, not new product choices.
