@@ -60,6 +60,17 @@ current-schema rejection. No migrations or weakened isolation are added here.
    does not inherently break the upstream Windows build; this is not a Windows
    deployment certification.
 
+## Bounded follow-up evidence
+
+The follow-up did not implement an unsafe DNS-before-private reorder or add
+privileged write machinery. See
+[`5gpn-host-authority-routing-decision-20261220.md`](5gpn-host-authority-routing-decision-20261220.md)
+for the tested management-alias counterexample, full seed-shaped routing matrix,
+measured unprivileged 3770/2770 + root/service 0640 rename/chown outcomes, exact
+candidate offline inspector/node-write checks and minimum product decisions.
+Both functionality gates above remain unresolved; passing evidence tests are
+not acceptance of the missing behavior.
+
 ## Verification / build
 
 `go.mod` floor remains 1.25.0. `/usr/bin/go` is actually Go 1.24.4 with auto
