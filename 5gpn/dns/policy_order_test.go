@@ -121,7 +121,7 @@ func TestHandWrittenRuleOutranksASubscriptionCoveringTheSameName(t *testing.T) {
 		},
 	}
 
-	compiled, err := compile(p.ordered(), dir)
+	compiled, err := compile(p.ordered(), dir, nil)
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}

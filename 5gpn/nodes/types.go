@@ -43,6 +43,7 @@ type NodeView struct {
 	Server    any    `json:"server"`
 	Port      any    `json:"port"`
 	InProxies bool   `json:"in_proxies"`
+	Config    string `json:"config"`
 }
 
 // View describes the current static nodes and the file revision that names it.
@@ -71,5 +72,12 @@ type ImportPreview struct {
 type DeleteResult struct {
 	Revision string     `json:"revision"`
 	Removed  string     `json:"removed"`
+	Nodes    []NodeView `json:"nodes"`
+}
+
+// UpdateResult describes a committed static-node replacement.
+type UpdateResult struct {
+	Revision string     `json:"revision"`
+	Updated  string     `json:"updated"`
 	Nodes    []NodeView `json:"nodes"`
 }

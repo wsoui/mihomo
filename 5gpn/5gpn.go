@@ -37,6 +37,7 @@ var (
 const (
 	capabilityCoreKey         = "5gpn-core"
 	capabilityDNSKey          = "5gpn-dns"
+	capabilityFallbackKey     = "5gpn-fallback"
 	capabilityNodesKey        = "5gpn-nodes"
 	capabilityInterceptionKey = "5gpn-interception"
 	capabilityBotKey          = "5gpn-bot"
@@ -77,6 +78,7 @@ func Start(home string, onFatal func(error)) error {
 	})
 
 	api.Advertise(capabilityCoreKey, api.Feature{Version: 1})
+	api.Advertise(capabilityFallbackKey, api.Feature{Version: 1})
 	api.Advertise(capabilityNodesKey, api.Feature{Version: 1})
 	installed.Store(true)
 	log.Infoln("[5GPN] state directory %s", dir)
@@ -296,6 +298,9 @@ func StartInterception(configPath string, onFatal func(error)) error {
 	}
 
 	if configPath == "" {
+		if svc := dnsRef.Load(); svc != nil {
+			tunnel.SetTrafficPolicy(combinedTrafficPolicy{resolver: svc.Resolver()})
+		}
 		return nil
 	}
 	e, err := engine.New(configPath, StateDir())
@@ -313,7 +318,7 @@ func StartInterception(configPath string, onFatal func(error)) error {
 	}
 	policy := e.TrafficPolicy()
 	dial.SetTrafficPolicy(policy, tunnel.IsEgressProxy)
-	tunnel.SetTrafficPolicy(policy)
+	tunnel.SetTrafficPolicy(combinedTrafficPolicy{extension: policy, resolver: svcResolver()})
 	tunnel.SetInterceptor(e.Interceptor())
 	engineRef.Store(e)
 	api.SetInterceptionEngine(e)
@@ -330,6 +335,48 @@ func StartInterception(configPath string, onFatal func(error)) error {
 	}
 	log.Infoln("[5GPN] interception engine installed from %s", configPath)
 	return nil
+}
+
+func svcResolver() *dns.Resolver {
+	if svc := dnsRef.Load(); svc != nil {
+		return svc.Resolver()
+	}
+	return nil
+}
+
+type combinedTrafficPolicy struct {
+	extension C.TrafficPolicy
+	resolver  *dns.Resolver
+}
+
+func (p combinedTrafficPolicy) ClientPolicyActive() bool {
+	return (p.extension != nil && p.extension.ClientPolicyActive()) || (p.resolver != nil && p.resolver.ClientPolicyActive())
+}
+
+func (p combinedTrafficPolicy) RouteClient(metadata *C.Metadata) C.ClientRouteAction {
+	if p.extension == nil {
+		return C.ClientRouteNone
+	}
+	return p.extension.RouteClient(metadata)
+}
+
+func (p combinedTrafficPolicy) RouteClientProxy(metadata *C.Metadata) (string, bool) {
+	if p.extension != nil {
+		if group, ok := p.extension.RouteClientProxy(metadata); ok {
+			return group, true
+		}
+	}
+	if p.resolver == nil || metadata == nil {
+		return "", false
+	}
+	return p.resolver.RouteClientProxy(metadata.RuleHost())
+}
+
+func (p combinedTrafficPolicy) SelectEgress(metadata *C.Metadata, owner string, ownerOnly bool) (string, error) {
+	if p.extension == nil {
+		return "", errors.New("5gpn: interception traffic policy is not running")
+	}
+	return p.extension.SelectEgress(metadata, owner, ownerOnly)
 }
 
 func captureBindingForDNS(binding engine.CaptureBinding) dns.Capture {

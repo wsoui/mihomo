@@ -20,8 +20,9 @@ import (
 // step that produced it, and is what every counter, the query log, and the
 // resolve diagnostic report.
 type Verdict struct {
-	Verdict string `json:"verdict,omitempty"`
-	Reason  string `json:"reason,omitempty"`
+	Verdict     string `json:"verdict,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+	EgressGroup string `json:"egress_group,omitempty"`
 }
 
 // Capture is what the interception engine says about a name.
@@ -210,7 +211,7 @@ func (r *Resolver) SetLocalNames(names []string) {
 // entry's TTL expires -- which turns an apply into a silent no-op for exactly
 // the names the operator was most likely editing.
 func (r *Resolver) SetPolicy(p Policy, cacheDir string) error {
-	compiled, err := compile(p, cacheDir)
+	compiled, err := compile(p, cacheDir, nil)
 	if err != nil {
 		return err
 	}
@@ -218,9 +219,28 @@ func (r *Resolver) SetPolicy(p Policy, cacheDir string) error {
 	return nil
 }
 
+// RouteClientProxy returns the downstream egress selected by a proxy DNS rule.
+// It deliberately does not make a DNS decision: the rule still only says
+// direct, gateway, or block. This is the follow-up hint consumed when a client
+// connection arrives at the gateway after the sniffer recovers its host.
+func (r *Resolver) RouteClientProxy(host string) (string, bool) {
+	decision := r.Decide(host)
+	if decision.Rule == nil || decision.Verdict.Verdict != "proxy" || decision.Rule.EgressGroup == "" {
+		return "", false
+	}
+	return decision.Rule.EgressGroup, true
+}
+
 func (r *Resolver) setCompiledPolicy(compiled *compiledPolicy) {
 	r.policy.Store(compiled)
 	r.cache.Flush()
+}
+
+// ClientPolicyActive reports whether any DNS gateway rule carries a downstream
+// egress hint that must be applied when the steered client flow arrives.
+func (r *Resolver) ClientPolicyActive() bool {
+	policy := r.policy.Load()
+	return policy != nil && policy.clientPolicyActive()
 }
 
 // SetUpstreams rebuilds both groups and retires the previous pair.

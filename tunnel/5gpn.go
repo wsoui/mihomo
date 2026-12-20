@@ -19,6 +19,8 @@ var trafficPolicy atomic.Pointer[C.TrafficPolicy]
 
 var egressProxyNames atomic.Pointer[map[string]struct{}]
 
+var clientRouteProxyNames atomic.Pointer[map[string]struct{}]
+
 var egressProxyUpdateCallback atomic.Pointer[func()]
 
 var clientBoundaryUpdateCallback atomic.Pointer[func()]
@@ -82,6 +84,7 @@ func fixedClientBoundaryReadyLocked() bool {
 
 func publishEgressProxyNames(newProxies map[string]C.Proxy) {
 	names := make(map[string]struct{})
+	clientNames := make(map[string]struct{})
 	for name, proxy := range newProxies {
 		if proxy == nil {
 			continue
@@ -95,20 +98,47 @@ func publishEgressProxyNames(newProxies map[string]C.Proxy) {
 		if name == "GLOBAL" {
 			continue
 		}
+		if clientRouteProxySelectable(proxy.Type()) {
+			clientNames[name] = struct{}{}
+		}
 		switch proxy.Type() {
 		case C.Selector, C.Fallback, C.URLTest, C.LoadBalance:
 			names[name] = struct{}{}
 		}
 	}
 	egressProxyNames.Store(&names)
+	clientRouteProxyNames.Store(&clientNames)
 	if callback := egressProxyUpdateCallback.Load(); callback != nil {
 		(*callback)()
+	}
+}
+
+func clientRouteProxySelectable(adapterType C.AdapterType) bool {
+	switch adapterType {
+	case C.Direct, C.Reject, C.RejectDrop, C.Compatible, C.Pass, C.PassRule, C.Rematch, C.Dns,
+		C.Relay, C.Selector, C.Fallback, C.URLTest, C.LoadBalance:
+		return false
+	default:
+		return true
 	}
 }
 
 // IsEgressProxy reports whether name is a live operator-selectable egress.
 func IsEgressProxy(name string) bool {
 	names := egressProxyNames.Load()
+	if names == nil {
+		return false
+	}
+	_, exists := (*names)[name]
+	return exists
+}
+
+// IsClientRouteProxy reports whether name is a live mihomo proxy target that a
+// DNS "gateway" rule may route an ordinary client connection to. This is wider
+// than extension egress binding: extension-transformed traffic keeps the narrow
+// group-only catalog exposed by IsEgressProxy.
+func IsClientRouteProxy(name string) bool {
+	names := clientRouteProxyNames.Load()
 	if names == nil {
 		return false
 	}
@@ -145,6 +175,12 @@ func clientRouteProxyFor(metadata *C.Metadata) (string, bool) {
 	}
 	switch (*policy).RouteClient(metadata) {
 	case C.ClientRouteNone:
+		if group, ok := (*policy).RouteClientProxy(metadata); ok {
+			if IsClientRouteProxy(group) {
+				return group, true
+			}
+			return "REJECT", true
+		}
 		return "", false
 	case C.ClientRouteDirect:
 		return "DIRECT", true

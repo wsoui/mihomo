@@ -24,6 +24,10 @@ func (*dialTestPolicy) RouteClient(*C.Metadata) C.ClientRouteAction {
 	return C.ClientRouteNone
 }
 
+func (*dialTestPolicy) RouteClientProxy(*C.Metadata) (string, bool) {
+	return "", false
+}
+
 func (p *dialTestPolicy) SelectEgress(metadata *C.Metadata, owner string, ownerOnly bool) (string, error) {
 	p.metadata = append(p.metadata, metadata.Clone())
 	p.owner = owner

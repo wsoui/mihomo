@@ -185,6 +185,10 @@ func proxyView(item *yaml.Node, members map[string]struct{}) (NodeView, error) {
 	if item.Kind != yaml.MappingNode {
 		return NodeView{}, fmt.Errorf("entry must be a mapping")
 	}
+	configBytes, err := encodeStandaloneNode(item)
+	if err != nil {
+		return NodeView{}, err
+	}
 	nameNode, _, err := mappingValue(item, "name")
 	if err != nil {
 		return NodeView{}, err
@@ -223,6 +227,7 @@ func proxyView(item *yaml.Node, members map[string]struct{}) (NodeView, error) {
 		Server:    scalarJSONValue(serverNode),
 		Port:      scalarJSONValue(portNode),
 		InProxies: inProxies,
+		Config:    string(configBytes),
 	}, nil
 }
 
@@ -379,6 +384,19 @@ func encodeDocument(document *yaml.Node) ([]byte, error) {
 	}
 	if err := encoder.Close(); err != nil {
 		return nil, fmt.Errorf("finish mihomo YAML: %w", err)
+	}
+	return output.Bytes(), nil
+}
+
+func encodeStandaloneNode(node *yaml.Node) ([]byte, error) {
+	var output bytes.Buffer
+	encoder := yaml.NewEncoder(&output)
+	encoder.SetIndent(2)
+	if err := encoder.Encode(node); err != nil {
+		return nil, fmt.Errorf("encode proxy node: %w", err)
+	}
+	if err := encoder.Close(); err != nil {
+		return nil, fmt.Errorf("finish proxy node: %w", err)
 	}
 	return output.Bytes(), nil
 }

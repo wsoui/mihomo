@@ -9,11 +9,12 @@ import (
 
 // RuleRef names the policy rule that decided a name.
 type RuleRef struct {
-	ID      string      `json:"id"`
-	Kind    MatcherKind `json:"kind"`
-	Value   string      `json:"value"`
-	Intent  Intent      `json:"intent"`
-	Entries int         `json:"entries"`
+	ID          string      `json:"id"`
+	Kind        MatcherKind `json:"kind"`
+	Value       string      `json:"value"`
+	Intent      Intent      `json:"intent"`
+	EgressGroup string      `json:"egress_group,omitempty"`
+	Entries     int         `json:"entries"`
 }
 
 // Explanation is the resolve diagnostic: what this name does right now, and
@@ -56,11 +57,12 @@ func (r *Resolver) Explain(ctx context.Context, name string) Explanation {
 	}
 	if decision.Rule != nil {
 		out.Rule = &RuleRef{
-			ID:      decision.Rule.ID,
-			Kind:    decision.Rule.Kind,
-			Value:   decision.Rule.Value,
-			Intent:  decision.Rule.Intent,
-			Entries: decision.Rule.entries,
+			ID:          decision.Rule.ID,
+			Kind:        decision.Rule.Kind,
+			Value:       decision.Rule.Value,
+			Intent:      decision.Rule.Intent,
+			EgressGroup: decision.Rule.EgressGroup,
+			Entries:     decision.Rule.entries,
 		}
 	}
 

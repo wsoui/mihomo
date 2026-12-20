@@ -333,7 +333,7 @@ func (s *Service) refreshCompiledPolicy() error {
 	s.updateMu.Lock()
 	defer s.updateMu.Unlock()
 	document, _ := s.Document()
-	compiled, err := compile(document.Policy, s.rulesDir)
+	compiled, err := compile(document.Policy, s.rulesDir, nil)
 	if err != nil {
 		return err
 	}
@@ -357,7 +357,7 @@ func prepareDocument(d Document, rulesDir string) (*preparedDocument, error) {
 	if err != nil {
 		return nil, err
 	}
-	policy, err := compile(d.Policy, rulesDir)
+	policy, err := compile(d.Policy, rulesDir, nil)
 	if err != nil {
 		return nil, err
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 
 	N "github.com/metacubex/mihomo/common/net"
@@ -50,6 +51,7 @@ type ShadowSocksOption struct {
 	UDP               bool           `proxy:"udp,omitempty"`
 	Plugin            string         `proxy:"plugin,omitempty"`
 	PluginOpts        map[string]any `proxy:"plugin-opts,omitempty"`
+	ProxyProtocol     bool           `proxy:"proxy-protocol,omitempty"`
 	UDPOverTCP        bool           `proxy:"udp-over-tcp,omitempty"`
 	UDPOverTCPVersion int            `proxy:"udp-over-tcp-version,omitempty"`
 	ClientFingerprint string         `proxy:"client-fingerprint,omitempty"`
@@ -152,6 +154,12 @@ type kcpTunOption struct {
 
 // StreamConnContext implements C.ProxyAdapter
 func (ss *ShadowSocks) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.Metadata) (_ net.Conn, err error) {
+	if ss.option.ProxyProtocol {
+		if err := writeProxyProtocolV1Header(c, metadata); err != nil {
+			return nil, err
+		}
+	}
+
 	useEarly := false
 	switch ss.obfsMode {
 	case "tls":
@@ -209,6 +217,64 @@ func (ss *ShadowSocks) StreamConnContext(ctx context.Context, c net.Conn, metada
 	} else {
 		return ss.method.DialConn(c, M.ParseSocksaddrHostPort(metadata.String(), metadata.DstPort))
 	}
+}
+
+func writeProxyProtocolV1Header(conn net.Conn, metadata *C.Metadata) error {
+	src, srcPort := proxyProtocolSource(metadata, conn.LocalAddr())
+	dst, dstPort := proxyProtocolDestination(conn.RemoteAddr())
+	if !src.IsValid() || !dst.IsValid() || src.Is4() != dst.Is4() {
+		_, err := conn.Write([]byte("PROXY UNKNOWN\r\n"))
+		if err != nil {
+			return fmt.Errorf("write PROXY protocol header: %w", err)
+		}
+		return nil
+	}
+	family := "TCP6"
+	if src.Is4() {
+		family = "TCP4"
+	}
+	_, err := fmt.Fprintf(conn, "PROXY %s %s %s %d %d\r\n", family, src.String(), dst.String(), srcPort, dstPort)
+	if err != nil {
+		return fmt.Errorf("write PROXY protocol header: %w", err)
+	}
+	return nil
+}
+
+func proxyProtocolSource(metadata *C.Metadata, fallback net.Addr) (netip.Addr, uint16) {
+	if metadata != nil && metadata.SourceValid() {
+		return metadata.SrcIP.Unmap(), metadata.SrcPort
+	}
+	return addrPortFromNetAddr(fallback)
+}
+
+func proxyProtocolDestination(addr net.Addr) (netip.Addr, uint16) {
+	return addrPortFromNetAddr(addr)
+}
+
+func addrPortFromNetAddr(addr net.Addr) (netip.Addr, uint16) {
+	switch value := addr.(type) {
+	case *net.TCPAddr:
+		if parsed, ok := netip.AddrFromSlice(value.IP); ok {
+			return parsed.Unmap(), uint16(value.Port)
+		}
+	case *net.UDPAddr:
+		if parsed, ok := netip.AddrFromSlice(value.IP); ok {
+			return parsed.Unmap(), uint16(value.Port)
+		}
+	}
+	host, port, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return netip.Addr{}, 0
+	}
+	parsed, err := netip.ParseAddr(host)
+	if err != nil {
+		return netip.Addr{}, 0
+	}
+	parsedPort, err := strconv.ParseUint(port, 10, 16)
+	if err != nil {
+		return netip.Addr{}, 0
+	}
+	return parsed.Unmap(), uint16(parsedPort)
 }
 
 func (ss *ShadowSocks) dialContext(ctx context.Context) (c net.Conn, err error) {

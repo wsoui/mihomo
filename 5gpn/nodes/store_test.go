@@ -177,6 +177,36 @@ func TestImportAcceptsPlainAndBase64URILists(t *testing.T) {
 	}
 }
 
+func TestImportDefaultsProxyProtocolOffOnNewNodes(t *testing.T) {
+	store, path, original := newTestStore(t, testConfig)
+	content := []byte("ss://YWVzLTEyOC1nY206cGFzcw@127.0.0.1:8388#URI%20One\n")
+	if _, err := store.Import(revisionOf(original), content); err != nil {
+		t.Fatal(err)
+	}
+	written, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(written, []byte("proxy-protocol: false")) || bytes.Contains(written, []byte("proxy-protocol: true")) {
+		t.Fatalf("import did not default proxy-protocol off:\n%s", written)
+	}
+}
+
+func TestImportRespectsExplicitProxyProtocolFalse(t *testing.T) {
+	store, path, original := newTestStore(t, testConfig)
+	content := []byte("name: Explicit\ntype: ss\nserver: 127.0.0.1\nport: 8388\ncipher: aes-128-gcm\npassword: pass\nproxy-protocol: false\n")
+	if _, err := store.Import(revisionOf(original), content); err != nil {
+		t.Fatal(err)
+	}
+	written, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(written, []byte("proxy-protocol: false")) || bytes.Contains(written, []byte("proxy-protocol: true")) {
+		t.Fatalf("explicit proxy-protocol value was not preserved:\n%s", written)
+	}
+}
+
 func TestWholeSubscriptionRejectsURLSafeBase64(t *testing.T) {
 	if _, err := decodeSubscriptionBase64("_w"); err == nil {
 		t.Fatal("URL-safe Base64 was accepted for a whole subscription")
@@ -341,6 +371,52 @@ func TestDeleteRemovesNodeAndProxiesMembershipWithExactBackup(t *testing.T) {
 	if !bytes.Contains(written, []byte("# top-level comment")) {
 		t.Fatalf("unrelated comment was lost:\n%s", written)
 	}
+}
+
+func TestUpdateReplacesCurrentNodeAndPreservesMembership(t *testing.T) {
+	store, path, original := newTestStore(t, testConfig)
+	result, err := store.Update(revisionOf(original), "Existing", []byte(`name: Existing
+type: http
+server: updated.example
+port: 9090
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Updated != "Existing" || len(result.Nodes) != 1 {
+		t.Fatalf("unexpected update result: %+v", result)
+	}
+	node := result.Nodes[0]
+	if node.Server != "updated.example" || node.Port != 9090 || !node.InProxies || !strings.Contains(node.Config, "server: updated.example") {
+		t.Fatalf("unexpected updated node: %+v", node)
+	}
+	backup, err := os.ReadFile(path + ".5gpn-nodes.bak")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(backup, original) {
+		t.Fatal("backup is not the exact previous file")
+	}
+	written, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(written, []byte("server: updated.example")) || !bytes.Contains(written, []byte("- Existing")) {
+		t.Fatalf("updated node or membership missing:\n%s", written)
+	}
+}
+
+func TestUpdateRejectsRenamingCurrentNode(t *testing.T) {
+	store, path, original := newTestStore(t, testConfig)
+	_, err := store.Update(revisionOf(original), "Existing", []byte(`name: Renamed
+type: http
+server: renamed.example
+port: 9090
+`))
+	if !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid input, got %v", err)
+	}
+	assertConfigUnchangedAndNoBackup(t, path, original)
 }
 
 func TestEachCommitReplacesTheFixedPreviousBackup(t *testing.T) {

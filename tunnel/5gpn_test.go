@@ -45,6 +45,7 @@ type tunnelTestTrafficPolicy struct {
 	action C.ClientRouteAction
 	calls  int
 	host   string
+	proxy  string
 }
 
 func (*tunnelTestTrafficPolicy) ClientPolicyActive() bool { return true }
@@ -55,6 +56,10 @@ func (p *tunnelTestTrafficPolicy) RouteClient(metadata *C.Metadata) C.ClientRout
 		return C.ClientRouteNone
 	}
 	return p.action
+}
+
+func (p *tunnelTestTrafficPolicy) RouteClientProxy(*C.Metadata) (string, bool) {
+	return p.proxy, p.proxy != ""
 }
 
 func (*tunnelTestTrafficPolicy) SelectEgress(*C.Metadata, string, bool) (string, error) {
@@ -105,6 +110,44 @@ func TestClientRouteProxyMapsTypedActionsAndPreservesEarlierBoundaries(t *testin
 	prefix, _, _, decided, err := prepareClientRouting(special)
 	if err != nil || decided || prefix != nil || clientPrefixAllowsCapture(prefix) {
 		t.Fatalf("special-proxy flow obtained capture permission: prefix=%v decided=%v err=%v", prefix != nil, decided, err)
+	}
+}
+
+func TestDNSClientRouteProxyAcceptsConcreteProxyWithoutWideningExtensionEgress(t *testing.T) {
+	previousPolicy := trafficPolicy.Load()
+	previousEgress := egressProxyNames.Load()
+	previousClientRoutes := clientRouteProxyNames.Load()
+	defer func() {
+		trafficPolicy.Store(previousPolicy)
+		egressProxyNames.Store(previousEgress)
+		clientRouteProxyNames.Store(previousClientRoutes)
+	}()
+
+	publishEgressProxyNames(map[string]C.Proxy{
+		"DIRECT":  &tunnelTestProxy{name: "DIRECT", type_: C.Direct, udp: true},
+		"REJECT":  &tunnelTestProxy{name: "REJECT", type_: C.Reject, udp: true},
+		"Proxies": &tunnelTestProxy{name: "Proxies", type_: C.Selector, udp: true},
+		"sg.gs":   &tunnelTestProxy{name: "sg.gs", type_: C.Shadowsocks, udp: true},
+	})
+
+	if !IsClientRouteProxy("sg.gs") {
+		t.Fatal("concrete proxy was not accepted for DNS client routing")
+	}
+	if IsEgressProxy("sg.gs") {
+		t.Fatal("concrete proxy widened extension egress binding")
+	}
+	if !IsEgressProxy("Proxies") {
+		t.Fatal("selector group was not available to extension egress binding")
+	}
+	if IsClientRouteProxy("Proxies") {
+		t.Fatal("selector group was accepted as a DNS client route target")
+	}
+
+	SetTrafficPolicy(&tunnelTestTrafficPolicy{action: C.ClientRouteNone, proxy: "sg.gs"})
+	metadata := &C.Metadata{Type: C.HTTP, NetWork: C.TCP, Host: "route.example.com", DstPort: 443}
+	proxy, routed := clientRouteProxyFor(metadata)
+	if !routed || proxy != "sg.gs" {
+		t.Fatalf("DNS client route proxy = %q, %v", proxy, routed)
 	}
 }
 

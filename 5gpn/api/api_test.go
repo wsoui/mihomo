@@ -14,6 +14,7 @@ func TestControllerMountContract(t *testing.T) {
 
 	for _, path := range []string{
 		"/5gpn/dns/",
+		"/5gpn/fallback/",
 		"/5gpn/interception/",
 		"/5gpn/bot/",
 	} {
@@ -29,6 +30,7 @@ func TestControllerMountContract(t *testing.T) {
 
 	for _, path := range []string{
 		"/gpn/dns/",
+		"/gpn/fallback/",
 		"/gpn/interception/",
 		"/gpn/bot/",
 	} {

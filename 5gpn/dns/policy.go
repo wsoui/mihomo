@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	D "github.com/miekg/dns"
 )
@@ -17,10 +18,9 @@ import (
 // exactly that, which is the only reading of "ordered" they can hold in their
 // head while editing.
 //
-// A rule decides DNS steering and nothing else. IntentProxy means "answer with
-// the gateway address"; what mihomo does with the connection once it arrives is
-// the operator's rule tree, so a rule here never names a proxy, group, or
-// selector, and there is no field in which it could.
+// A rule decides DNS steering first. IntentProxy means "answer with the gateway
+// address"; EgressGroup optionally names the operator-owned proxy group the
+// gateway should select when that client connection arrives.
 
 // MatcherKind is how a rule's Value is interpreted.
 type MatcherKind string
@@ -79,6 +79,9 @@ type Rule struct {
 	Value   string      `json:"value"`
 	Intent  Intent      `json:"intent"`
 	Enabled bool        `json:"enabled"`
+	// EgressGroup applies only to proxy rules. Empty preserves the historical
+	// behaviour: the gateway answer enters mihomo's ordinary rule tree.
+	EgressGroup string `json:"egress_group,omitempty"`
 
 	// Format and IntervalSeconds apply to subscription rules and must be unset
 	// for every other kind.
@@ -157,9 +160,15 @@ var (
 	policyIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 )
 
+const reservedTerminalMatchEgressGroup = "__5GPN_TERMINAL_MATCH__"
+
 // Validate checks the whole policy. Rule IDs must be path-safe because they
 // name a subscription's cache file on disk.
 func (p Policy) Validate() error {
+	return p.validateEgress(nil)
+}
+
+func (p Policy) validateEgress(validEgressGroup func(string) bool) error {
 	if !validFallbacks[p.Fallback] {
 		return fmt.Errorf("%w: fallback %q must be auto, direct, or gateway", ErrInvalidPolicy, p.Fallback)
 	}
@@ -172,7 +181,7 @@ func (p Policy) Validate() error {
 			return fmt.Errorf("%w: duplicate rule id %q", ErrInvalidPolicy, r.ID)
 		}
 		seen[r.ID] = true
-		if err := r.Validate(); err != nil {
+		if err := r.validateEgress(validEgressGroup); err != nil {
 			return fmt.Errorf("rule %q: %w", r.ID, err)
 		}
 	}
@@ -181,6 +190,10 @@ func (p Policy) Validate() error {
 
 // Validate checks one rule's kind, intent, and value shape.
 func (r Rule) Validate() error {
+	return r.validateEgress(nil)
+}
+
+func (r Rule) validateEgress(validEgressGroup func(string) bool) error {
 	if !validIntents[r.Intent] {
 		return fmt.Errorf("%w: intent %q must be block, direct, or proxy", ErrInvalidPolicy, r.Intent)
 	}
@@ -196,6 +209,9 @@ func (r Rule) Validate() error {
 
 	if r.Kind != KindSubscription && (r.Format != "" || r.IntervalSeconds != 0) {
 		return fmt.Errorf("%w: kind %q must not set format or interval", ErrInvalidPolicy, r.Kind)
+	}
+	if err := validatePolicyRuleEgress(r.Intent, r.EgressGroup, validEgressGroup); err != nil {
+		return err
 	}
 
 	switch r.Kind {
@@ -213,6 +229,30 @@ func (r Rule) Validate() error {
 		if !isPolicyDomain(r.Value) {
 			return fmt.Errorf("%w: %q is not a valid domain", ErrInvalidPolicy, r.Value)
 		}
+	}
+	return nil
+}
+
+func validatePolicyRuleEgress(intent Intent, group string, validEgressGroup func(string) bool) error {
+	if group == "" {
+		return nil
+	}
+	if intent != IntentProxy {
+		return fmt.Errorf("%w: egress_group applies only to proxy rules", ErrInvalidPolicy)
+	}
+	if group == reservedTerminalMatchEgressGroup {
+		return fmt.Errorf("%w: egress_group uses a reserved internal name", ErrInvalidPolicy)
+	}
+	if !utf8.ValidString(group) || group != strings.TrimSpace(group) || len(group) > 128 {
+		return fmt.Errorf("%w: egress_group must contain at most 128 bytes without surrounding whitespace", ErrInvalidPolicy)
+	}
+	for _, character := range group {
+		if character == ',' || character < 0x20 {
+			return fmt.Errorf("%w: egress_group contains a comma or control character", ErrInvalidPolicy)
+		}
+	}
+	if validEgressGroup != nil && !validEgressGroup(group) {
+		return fmt.Errorf("%w: egress_group must be DIRECT or an available proxy group", ErrInvalidPolicy)
 	}
 	return nil
 }
@@ -307,11 +347,12 @@ func (d *domainSet) len() int {
 // a name and being able to explain the match are separate requirements, and the
 // matcher has discarded the declaration by the time a verdict exists.
 type compiledRule struct {
-	ID     string
-	Kind   MatcherKind
-	Value  string
-	Intent Intent
-	set    *domainSet
+	ID          string
+	Kind        MatcherKind
+	Value       string
+	Intent      Intent
+	EgressGroup string
+	set         *domainSet
 	// entries is the matcher's size, so the console can show an operator that a
 	// subscription fetched 62,000 names or that it fetched none yet.
 	entries int
@@ -328,8 +369,8 @@ type compiledPolicy struct {
 // rather than an error, so a policy can be applied before its first fetch
 // succeeds; a cache that exists but cannot be read is a hard failure, because
 // that is a matcher silently narrower than the operator's intent.
-func compile(p Policy, cacheDir string) (*compiledPolicy, error) {
-	if err := p.Validate(); err != nil {
+func compile(p Policy, cacheDir string, validEgressGroup func(string) bool) (*compiledPolicy, error) {
+	if err := p.validateEgress(validEgressGroup); err != nil {
 		return nil, err
 	}
 	out := &compiledPolicy{Rules: make([]compiledRule, 0, len(p.Rules)), Fallback: p.Fallback}
@@ -351,7 +392,7 @@ func compile(p Policy, cacheDir string) (*compiledPolicy, error) {
 			}
 		}
 		out.Rules = append(out.Rules, compiledRule{
-			ID: r.ID, Kind: r.Kind, Value: r.Value, Intent: r.Intent, set: set, entries: set.len(),
+			ID: r.ID, Kind: r.Kind, Value: r.Value, Intent: r.Intent, EgressGroup: r.EgressGroup, set: set, entries: set.len(),
 		})
 	}
 	return out, nil
@@ -405,7 +446,7 @@ func (c *compiledPolicy) classify(name string) (Verdict, *compiledRule) {
 		case IntentDirect:
 			return Verdict{Verdict: "direct", Reason: "force-direct"}, r
 		case IntentProxy:
-			return Verdict{Verdict: "proxy", Reason: "force-proxy"}, r
+			return Verdict{Verdict: "proxy", Reason: "force-proxy", EgressGroup: r.EgressGroup}, r
 		}
 	}
 	return Verdict{}, nil
@@ -416,4 +457,16 @@ func (c *compiledPolicy) fallback() Fallback {
 		return FallbackAuto
 	}
 	return c.Fallback
+}
+
+func (c *compiledPolicy) clientPolicyActive() bool {
+	if c == nil {
+		return false
+	}
+	for _, rule := range c.Rules {
+		if rule.Intent == IntentProxy && rule.EgressGroup != "" {
+			return true
+		}
+	}
+	return false
 }

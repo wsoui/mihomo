@@ -20,5 +20,6 @@ const (
 type TrafficPolicy interface {
 	ClientPolicyActive() bool
 	RouteClient(metadata *Metadata) ClientRouteAction
+	RouteClientProxy(metadata *Metadata) (string, bool)
 	SelectEgress(metadata *Metadata, owner string, ownerOnly bool) (string, error)
 }

@@ -352,6 +352,9 @@ func validateImportedNodes(items []*yaml.Node) ([]*yaml.Node, error) {
 		if _, prohibited := prohibitedProxyTypes[strings.ToLower(strings.TrimSpace(proxyType))]; prohibited {
 			return nil, fmt.Errorf("%w: proxy %d uses prohibited type %q", ErrInvalidInput, index, proxyType)
 		}
+		if err := defaultProxyProtocol(item); err != nil {
+			return nil, fmt.Errorf("%w: proxy %d: %v", ErrInvalidInput, index, err)
+		}
 		var mapping map[string]any
 		if err := item.Decode(&mapping); err != nil {
 			return nil, fmt.Errorf("%w: proxy %d cannot be decoded", ErrInvalidInput, index)
@@ -361,6 +364,21 @@ func validateImportedNodes(items []*yaml.Node) ([]*yaml.Node, error) {
 		}
 	}
 	return items, nil
+}
+
+func defaultProxyProtocol(item *yaml.Node) error {
+	value, _, err := mappingValue(item, "proxy-protocol")
+	if err != nil {
+		return err
+	}
+	if value != nil {
+		return nil
+	}
+	item.Content = append(item.Content,
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "proxy-protocol"},
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "false"},
+	)
+	return nil
 }
 
 func containsYAMLReference(node *yaml.Node) bool {

@@ -459,6 +459,13 @@ func (e *Engine) RouteClient(metadata *C.Metadata) C.ClientRouteAction {
 	return C.ClientRouteNone
 }
 
+// RouteClientProxy is not owned by the interception engine. DNS gateway rules
+// may attach a downstream egress hint, but extension routing still only returns
+// direct/reject/none here.
+func (e *Engine) RouteClientProxy(metadata *C.Metadata) (string, bool) {
+	return "", false
+}
+
 func (p *compiledTrafficPolicy) claimsCaptureHost(host string) bool {
 	if p == nil || host == "" {
 		return false

@@ -31,6 +31,12 @@ type importCandidate struct {
 	view  View
 }
 
+type updateCandidate struct {
+	bytes   []byte
+	updated string
+	view    View
+}
+
 // New returns a static-node store for configPath.
 func New(configPath string) (*Store, error) {
 	if strings.TrimSpace(configPath) == "" {
@@ -202,6 +208,59 @@ func (s *Store) Delete(expectedRevision, requestedName string) (DeleteResult, er
 	}, nil
 }
 
+// Update replaces one static node while preserving its Proxies selector membership.
+func (s *Store) Update(expectedRevision, requestedName string, content []byte) (UpdateResult, error) {
+	if err := validateExpectedRevision(expectedRevision); err != nil {
+		return UpdateResult{}, err
+	}
+	name, err := normalizeName(requestedName)
+	if err != nil {
+		return UpdateResult{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	initial, initialInfo, err := readRegularFile(s.path)
+	if err != nil {
+		return UpdateResult{}, err
+	}
+	if initialRevision := revisionOf(initial); initialRevision != expectedRevision {
+		return UpdateResult{}, &RevisionConflictError{Current: initialRevision}
+	}
+	lock, err := acquireFileLock(s.lockPath, initialInfo)
+	if err != nil {
+		return UpdateResult{}, err
+	}
+	defer lock.Close()
+
+	raw, _, err := readRegularFile(s.path)
+	if err != nil {
+		return UpdateResult{}, err
+	}
+	baseline := revisionOf(raw)
+	if baseline != expectedRevision {
+		return UpdateResult{}, &RevisionConflictError{Current: baseline}
+	}
+	candidate, err := s.buildUpdateCandidate(raw, name, content)
+	if err != nil {
+		return UpdateResult{}, err
+	}
+
+	latest, latestInfo, err := readRegularFile(s.path)
+	if err != nil {
+		return UpdateResult{}, err
+	}
+	latestRevision := revisionOf(latest)
+	if latestRevision != baseline {
+		return UpdateResult{}, &RevisionConflictError{Current: latestRevision}
+	}
+	if err := persistPreviousAndConfig(s.path, s.backupPath, latest, candidate.bytes, latestInfo); err != nil {
+		return UpdateResult{}, err
+	}
+	return UpdateResult{
+		Revision: revisionOf(candidate.bytes),
+		Updated:  candidate.updated,
+		Nodes:    candidate.view.Nodes,
+	}, nil
+}
+
 func (s *Store) buildImportCandidate(raw, content []byte) (importCandidate, error) {
 	document, err := parseConfigDocument(raw)
 	if err != nil {
@@ -313,6 +372,62 @@ func (s *Store) buildDeleteCandidate(raw []byte, name string) ([]byte, View, err
 		return nil, View{}, err
 	}
 	return candidateBytes, view, nil
+}
+
+func (s *Store) buildUpdateCandidate(raw []byte, requestedName string, content []byte) (updateCandidate, error) {
+	document, err := parseConfigDocument(raw)
+	if err != nil {
+		return updateCandidate{}, err
+	}
+	if document.proxies == nil {
+		return updateCandidate{}, fmt.Errorf("%w: static proxy %q was not found", ErrInvalidInput, requestedName)
+	}
+	items, err := parseImportedProxies(content)
+	if err != nil {
+		return updateCandidate{}, err
+	}
+	if len(items) != 1 {
+		return updateCandidate{}, fmt.Errorf("%w: editing one current node requires exactly one proxy node", ErrInvalidInput)
+	}
+	updatedName, err := proxyName(items[0], false)
+	if err != nil {
+		return updateCandidate{}, fmt.Errorf("%w: replacement proxy: %v", ErrInvalidInput, err)
+	}
+	if updatedName != requestedName {
+		return updateCandidate{}, fmt.Errorf("%w: replacement node name %q must match current node %q", ErrInvalidInput, updatedName, requestedName)
+	}
+
+	found := -1
+	for index, item := range document.proxies.Content {
+		currentName, err := proxyName(item, false)
+		if err != nil {
+			return updateCandidate{}, fmt.Errorf("static proxy %d: %w", index, err)
+		}
+		if currentName == requestedName {
+			found = index
+			continue
+		}
+		if currentName == updatedName {
+			return updateCandidate{}, fmt.Errorf("%w: replacement proxy name %q conflicts with another static proxy", ErrInvalidInput, updatedName)
+		}
+	}
+	if found < 0 {
+		return updateCandidate{}, fmt.Errorf("%w: static proxy %q was not found", ErrInvalidInput, requestedName)
+	}
+	document.proxies.Content[found] = items[0]
+
+	candidateBytes, err := encodeDocument(document.document)
+	if err != nil {
+		return updateCandidate{}, err
+	}
+	if err := s.validateCandidate(candidateBytes); err != nil {
+		return updateCandidate{}, err
+	}
+	view, err := document.view(revisionOf(candidateBytes))
+	if err != nil {
+		return updateCandidate{}, err
+	}
+	return updateCandidate{bytes: candidateBytes, updated: requestedName, view: view}, nil
 }
 
 func (s *Store) validateCandidate(candidate []byte) error {

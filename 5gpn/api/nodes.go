@@ -19,6 +19,7 @@ func nodesRouter() http.Handler {
 	r.Get("/", getNodes)
 	r.Post("/preview", previewNodes)
 	r.Post("/import", importNodes)
+	r.Put("/{name}", updateNode)
 	r.Delete("/{name}", deleteNode)
 	return r
 }
@@ -86,6 +87,34 @@ func importNodes(w http.ResponseWriter, r *http.Request) {
 	if err := applyCurrentConfig(); err != nil {
 		render.Status(r, http.StatusInternalServerError)
 		render.JSON(w, r, render.M{"message": "nodes were written, but reloading mihomo config failed: " + err.Error()})
+		return
+	}
+	render.JSON(w, r, result)
+}
+
+func updateNode(w http.ResponseWriter, r *http.Request) {
+	name := chi.URLParam(r, "name")
+	if strings.TrimSpace(name) == "" {
+		badRequest(w, r, "node name is required")
+		return
+	}
+	var body nodesImportRequest
+	if !decodeNodesImport(w, r, &body) {
+		return
+	}
+	store, err := currentNodeStore()
+	if err != nil {
+		nodesError(w, r, err)
+		return
+	}
+	result, err := store.Update(body.Revision, name, []byte(body.Content))
+	if err != nil {
+		nodesError(w, r, err)
+		return
+	}
+	if err := applyCurrentConfig(); err != nil {
+		render.Status(r, http.StatusInternalServerError)
+		render.JSON(w, r, render.M{"message": "node was updated, but reloading mihomo config failed: " + err.Error()})
 		return
 	}
 	render.JSON(w, r, result)
