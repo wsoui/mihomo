@@ -566,7 +566,7 @@ func handleUDPConn(packet C.PacketAdapter) {
 				return nil, nil, err
 			}
 
-			dialMetadata := metadata.Pure()
+			dialMetadata := dnsClientDialMetadata(metadata.Pure(), prefix)
 			ctx, cancel := context.WithTimeout(context.Background(), C.DefaultUDPTimeout)
 			defer cancel()
 			rawPc, err := retry(ctx, func(ctx context.Context) (C.PacketConn, error) {
@@ -686,7 +686,7 @@ func handleTCPConn(connCtx C.ConnContext) {
 	}
 
 	dialMetadata := metadata
-	if !managedEgressCarrierPresent(metadata.SpecialRules) && len(metadata.Host) > 0 {
+	if (prefix == nil || prefix.dnsTarget == "") && !managedEgressCarrierPresent(metadata.SpecialRules) && len(metadata.Host) > 0 {
 		if node, ok := resolver.DefaultHosts.Search(metadata.Host, false); ok {
 			if dstIp, _ := node.RandIP(); !resolver.IsFakeIP(dstIp) {
 				dialMetadata.DstIP = dstIp
@@ -695,6 +695,7 @@ func handleTCPConn(connCtx C.ConnContext) {
 			}
 		}
 	}
+	dialMetadata = dnsClientDialMetadata(dialMetadata, prefix)
 	dialMetadata = extensionEgressDialMetadata(dialMetadata)
 	dialMetadata = managedSystemEgressDialMetadata(dialMetadata)
 

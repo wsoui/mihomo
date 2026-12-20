@@ -318,6 +318,12 @@ func prepareClientRouting(metadata *C.Metadata) (prefix *clientRulePrefix, proxy
 	if !clientPolicyActiveFor(metadata) {
 		return nil, nil, nil, false, nil
 	}
+	policy := trafficPolicy.Load()
+	if policy != nil && (*policy).RouteClient(metadata) == C.ClientRouteNone {
+		if target, claimed := (*policy).RouteClientProxy(metadata); claimed {
+			return prepareDNSClientRouting(metadata, target)
+		}
+	}
 	state, err := resolveClientRulePrefix(metadata)
 	if err != nil {
 		if clientPolicyClaims(metadata) {
@@ -329,14 +335,34 @@ func prepareClientRouting(metadata *C.Metadata) (prefix *clientRulePrefix, proxy
 	if state.matched {
 		return prefix, state.proxy, state.rule, true, nil
 	}
-	if specialProxy, routed := clientRouteProxyFor(metadata); routed {
-		metadata.SpecialProxy = specialProxy
+	// Recheck a late DNS claim through the public-origin authorization, never
+	// through the name-only helper that also maps extension typed actions.
+	if current := trafficPolicy.Load(); current != nil && (*current).RouteClient(metadata) == C.ClientRouteNone {
+		if target, claimed := (*current).RouteClientProxy(metadata); claimed {
+			return prepareDNSClientRouting(metadata, target)
+		}
+		return prefix, nil, nil, false, nil
+	}
+	// Only typed extension actions remain here. Do not call the name-only
+	// DNS helper after a policy snapshot change and bypass public pinning.
+	if current := trafficPolicy.Load(); current != nil {
+		switch (*current).RouteClient(metadata) {
+		case C.ClientRouteNone:
+			return prefix, nil, nil, false, nil
+		case C.ClientRouteDirect:
+			metadata.SpecialProxy = "DIRECT"
+		default:
+			metadata.SpecialProxy = "REJECT"
+		}
 		return prefix, nil, nil, true, nil
 	}
 	return prefix, nil, nil, false, nil
 }
 
 func resolvePreparedClientRouting(metadata *C.Metadata, prefix *clientRulePrefix, proxy C.Proxy, rule C.Rule) (C.Proxy, C.Rule, error) {
+	if prefix != nil && prefix.dnsTarget != "" {
+		return resolveDNSClientRouting(metadata, *prefix)
+	}
 	if prefix != nil && !clientRulePrefixCurrent(*prefix) {
 		metadata.SpecialProxy = "REJECT"
 		proxy = nil
@@ -356,13 +382,16 @@ func resolvePreparedClientRouting(metadata *C.Metadata, prefix *clientRulePrefix
 }
 
 type clientRulePrefix struct {
-	proxy     C.Proxy
-	rule      C.Rule
-	remainder []C.Rule
-	helper    C.RuleMatchHelper
-	matched   bool
-	epoch     uint64
-	guard     C.Rule
+	proxy      C.Proxy
+	rule       C.Rule
+	remainder  []C.Rule
+	helper     C.RuleMatchHelper
+	matched    bool
+	epoch      uint64
+	guard      C.Rule
+	dnsTarget  string
+	dnsAddress netip.Addr
+	dnsGateway netip.Addr
 }
 
 // resolveClientRulePrefix evaluates the operator-owned rules through the fixed

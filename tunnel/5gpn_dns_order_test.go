@@ -8,10 +8,11 @@ import (
 	R "github.com/metacubex/mihomo/rules"
 )
 
-// This is an evidence probe, not an implementation of the requested reorder.
-// It locks in what the exact current candidate does with the shipped seed's
-// gateway/private suffix, including the concrete DstIP missed by host-only tests.
+// Preserve the seed-shaped management and IP prefix under the explicitly
+// approved public-only DNS contract. Concrete private/gateway addresses remain
+// non-overridable; host-only cases additionally run the public pinning guard.
 func TestBackendEvidenceDNSOrderingAndManagementBoundary(t *testing.T) {
+	dnsPublicFixtures(t)
 	previousPolicy := trafficPolicy.Load()
 	previousEgress := egressProxyNames.Load()
 	previousClients := clientRouteProxyNames.Load()
@@ -78,7 +79,7 @@ func TestBackendEvidenceDNSOrderingAndManagementBoundary(t *testing.T) {
 		if target, ok := clientRouteProxyFor(m); !ok || target != "DIRECT" || m.RemoteAddress() != "127.0.0.1:9090" {
 			t.Fatalf("counterexample invalid: target=%q routed=%v address=%s", target, ok, m.RemoteAddress())
 		}
-		t.Log("A blanket DNS-before-private reorder would authorize DIRECT to 127.0.0.1:9090; current private REJECT is the only guard for this management alias")
+		t.Log("A blanket DNS-before-private reorder without public validation would authorize DIRECT to 127.0.0.1:9090; retain private REJECT and public-only authorization")
 	})
 	for _, test := range []struct {
 		name, host, ip, target, special string
@@ -88,22 +89,22 @@ func TestBackendEvidenceDNSOrderingAndManagementBoundary(t *testing.T) {
 		action                          C.ClientRouteAction
 		want                            C.Proxy
 	}{
-		{name: "public concrete DNS target", host: "route.example.com", ip: "203.0.113.8", target: "sg.gs", want: node},
-		{name: "public DIRECT DNS target", host: "route.example.com", ip: "203.0.113.8", target: "DIRECT", want: direct},
-		{name: "missing DNS target fails closed", host: "route.example.com", ip: "203.0.113.8", target: "removed", want: reject},
+		{name: "public concrete DNS target", host: "route.example.com", ip: "8.8.8.8", target: "sg.gs", want: node},
+		{name: "public DIRECT DNS target", host: "route.example.com", ip: "8.8.8.8", target: "DIRECT", want: direct},
+		{name: "missing DNS target fails closed", host: "route.example.com", ip: "8.8.8.8", target: "removed", want: reject},
 		{name: "gateway DstIP defeats concrete DNS claim", host: "route.example.com", ip: "198.51.100.1", target: "sg.gs", want: reject},
 		{name: "private DstIP defeats concrete DNS claim", host: "route.example.com", ip: "10.1.2.3", target: "sg.gs", want: reject},
 		{name: "private DstIP defeats DIRECT DNS claim", host: "route.example.com", ip: "10.1.2.3", target: "DIRECT", want: reject},
-		{name: "unresolved sniff host bypasses no-resolve IP predicates normally", host: "route.example.com", target: "sg.gs", want: node},
+		{name: "unresolved public host is checked and pinned after prefix", host: "route.example.com", target: "sg.gs", want: node},
 		{name: "no DNS claim private still rejected", host: "route.example.com", ip: "10.1.2.3", want: reject},
-		{name: "no DNS claim ordinary MATCH", host: "route.example.com", ip: "203.0.113.8", want: fallback},
+		{name: "no DNS claim ordinary MATCH", host: "route.example.com", ip: "8.8.8.8", want: fallback},
 		{name: "management hostname wins over DNS node", host: console, ip: "127.0.0.1", target: "sg.gs", want: direct},
 		{name: "management blocked port wins over DNS DIRECT", host: console, ip: "127.0.0.1", target: "DIRECT", port: 8080, want: reject},
 		{name: "management UDP wins over DNS DIRECT", host: console, target: "DIRECT", network: C.UDP, port: 53, want: reject},
 		{name: "fixed UDP443 wins over node", host: "route.example.com", target: "sg.gs", network: C.UDP, want: reject},
 		{name: "SpecialRules cannot bypass private prefix", host: "route.example.com", ip: "10.1.2.3", target: "sg.gs", special: "bypass", want: reject},
 		{name: "extension DIRECT still subordinate to private prefix", host: "route.example.com", ip: "10.1.2.3", target: "sg.gs", action: C.ClientRouteDirect, want: reject},
-		{name: "extension REJECT beats public DNS target", host: "route.example.com", ip: "203.0.113.8", target: "sg.gs", action: C.ClientRouteReject, want: reject},
+		{name: "extension REJECT beats public DNS target", host: "route.example.com", ip: "8.8.8.8", target: "sg.gs", action: C.ClientRouteReject, want: reject},
 		{name: "INNER console cannot use panel allow", host: console, ip: "127.0.0.1", target: "sg.gs", kind: C.INNER, want: reject},
 		{name: "INNER private cannot use DNS DIRECT", host: "route.example.com", ip: "10.1.2.3", target: "DIRECT", kind: C.INNER, want: reject},
 	} {
@@ -121,7 +122,11 @@ func TestBackendEvidenceDNSOrderingAndManagementBoundary(t *testing.T) {
 			if kind == 0 {
 				kind = C.HTTP
 			}
-			m := &C.Metadata{Type: kind, NetWork: network, Host: test.host, DstPort: port, SpecialRules: test.special}
+			host := test.host
+			if test.ip != "" && host == "route.example.com" {
+				host = "8.8.8.8"
+			}
+			m := &C.Metadata{Type: kind, NetWork: network, Host: host, DstPort: port, SpecialRules: test.special}
 			if test.ip != "" {
 				m.DstIP = netip.MustParseAddr(test.ip)
 			}

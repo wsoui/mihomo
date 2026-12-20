@@ -33,6 +33,9 @@ type Explanation struct {
 	// Origin is what mihomo would get for the same name after the sniffer,
 	// which is a different question and routinely a different answer.
 	Origin []string `json:"origin,omitempty"`
+	// This describes the downstream fork contract, not a claim that this
+	// DNS-only diagnostic has authorized a particular future connection.
+	EgressScope string `json:"egress_scope,omitempty"`
 }
 
 // Explain answers "what happens to this name" by running the real resolution
@@ -60,6 +63,9 @@ func (r *Resolver) Explain(ctx context.Context, name string) Explanation {
 		out.Gateway = gw.String()
 	}
 	if decision.Rule != nil {
+		if decision.Rule.EgressGroup != "" {
+			out.EgressScope = "public-origin-only"
+		}
 		out.Rule = &RuleRef{
 			ID:          decision.Rule.ID,
 			Kind:        decision.Rule.Kind,

@@ -19,12 +19,15 @@ func TestClientEgressSurvivesRuntimeSnapshotUpdates(t *testing.T) {
 		t.Fatalf("client route = %q, %v", group, ok)
 	}
 	explain := r.Explain(context.Background(), "route.example.com")
-	if explain.Rule == nil || explain.Rule.EgressGroup != "sg.gs" || explain.Verdict.Verdict != "proxy" {
+	if explain.Rule == nil || explain.Rule.EgressGroup != "sg.gs" || explain.Verdict.Verdict != "proxy" || explain.EgressScope != "public-origin-only" {
 		t.Fatalf("explanation lost egress: %+v", explain)
 	}
 	policyWith(t, r, FallbackAuto)
 	if r.ClientPolicyActive() {
 		t.Fatal("removed egress remained active")
+	}
+	if view := r.Explain(context.Background(), "route.example.com"); view.EgressScope != "" {
+		t.Fatalf("removed egress retained scope: %+v", view)
 	}
 	if group, ok := r.RouteClientProxy("route.example.com"); ok {
 		t.Fatalf("removed route remained %q", group)

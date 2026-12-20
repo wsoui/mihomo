@@ -1,5 +1,10 @@
 # Bounded follow-up: host authority and DNS route order
 
+Historical evidence at `70d55f5a`: the parent subsequently relayed operator
+approval of public-origin-only DNS overrides. The routing choice below is
+superseded by `5gpn-dns-public-egress-contract.md` and its implementation.
+The host write-authority incompatibility and measured evidence remain current.
+
 This follow-up does **not** change routing behavior or loosen a protection. It
 adds a seed-shaped counterexample test and records measured host-DAC results.
 No live service, installed file, account, permission boundary, installer or

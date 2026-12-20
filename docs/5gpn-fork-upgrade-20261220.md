@@ -40,13 +40,14 @@ current-schema rejection. No migrations or weakened isolation are added here.
    does not prove the non-root service can write. Fallback persistence also has
    older, weaker locking/no-follow/fsync semantics than the nodes store. No
    root helper, privilege bridge, broad chown, or inspector relaxation was added.
-2. **Rule priority contract.** Upstream `resolveClientRulePrefix` evaluates the
-   entire default rule prefix through the fixed UDP/443 guard before DNS egress.
-   The product template places gateway/private IP REJECT rules *before* this
-   guard. Thus the requested precedence “management protection -> user DNS
-   egress -> gateway/private REJECT” is NOT established by this candidate.
-   Existing safety prefix precedence was not silently weakened; this requires
-   a separate reviewed design across installer and tunnel before deployment.
+2. **DNS public-origin-only contract (scope decision received).** Parent reports
+   operator approval of public-only DNS egress: management/gateway/private and
+   all special-purpose addresses are not overridable. The original literal
+   DNS-before-private ordering is deliberately superseded. The entire upstream
+   fixed prefix remains first; DNS leaf/DIRECT selection additionally validates
+   and pins public origins. See `5gpn-dns-public-egress-contract.md` for runtime
+   checks, UI coordination and exact acceptance scope. This resolves the local
+   scope/implementation item, not the other deployment gates.
 3. **Production runtime gate.** Parent's read-only evidence reports systemd 255,
    `Delegate=no`, `ProtectControlGroups=yes`. Stable requires systemd >=257,
    pure cgroup v2 memory/pids delegation and mandatory worker startup isolation.
@@ -68,8 +69,9 @@ privileged write machinery. See
 for the tested management-alias counterexample, full seed-shaped routing matrix,
 measured unprivileged 3770/2770 + root/service 0640 rename/chown outcomes, exact
 candidate offline inspector/node-write checks and minimum product decisions.
-Both functionality gates above remain unresolved; passing evidence tests are
-not acceptance of the missing behavior.
+That document records the historical state at the evidence-only follow-up.
+The later parent-relayed public-only decision and implementation are documented
+in `5gpn-dns-public-egress-contract.md`; host write authority remains unresolved.
 
 ## Verification / build
 
