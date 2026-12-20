@@ -1,530 +1,554 @@
-# ADR: Privileged typed config-writer broker for preserved Web CRUD
+# ADR: typed root persistence broker with unprivileged node validation
 
-- Status: **design proposal only; not approved for implementation**
-- Date: 2026-12-20
-- Base reviewed: `6d238fc4529b92f4381f3ec6909481a7df63f5ef`
-- Scope: preserve node CRUD/edit + fallback Web APIs while retaining root-owned,
-  non-group/other-writable host YAML and root-only host inspector.
-- Explicit non-scope: root shell/exec service, arbitrary file writer, config
-  replacement API, package installer, migration executable, daemon reload/
-  control API command, deployment or permission changes on a live host.
+- Status: **DESIGN ONLY, revision 2; independent review required before implementation**
+- Date: 2026-12-21 (initial proposal 2026-12-20)
+- Implementation base: `6d238fc4529b92f4381f3ec6909481a7df63f5ef`
+- Initial ADR commit: `d7433df58680508bfaa389bb81fa6f6a160765e7`
+- Parent-relayed product requirement: preserve Web CRUD, full single-node YAML
+  editing and existing authenticated node-config visibility. No new direct
+  end-user authorization or production state is asserted by this lane.
+- No broker/validator implementation, service installation, migration, production
+  action or push is authorized by this document.
 
-## Context / decision
+## 1. Decision and corrections to initial proposal
 
-The parent reports the operator agreed to retain Web CRUD but asked for strict
-mechanism design first. Existing measured DAC evidence shows an ordinary service
-UID cannot `chown` a staged candidate to root or rename over root-owned YAML in
-the existing sticky setgid config directory. Opening the original for writing
-also fails. Removing sticky permits replacing it with service-owned content and
-thus breaks root inspector. `CAP_NET_BIND_SERVICE`, directory ownership, systemd
-`ReadWritePaths`, and setgid are not authority to chown root files. No safe
-in-process trick can satisfy all three properties.
+Recommend a fixed AF_UNIX **typed persistence broker**, not a generic root YAML
+writer/executor. Root parses only bounded plain YAML syntax into inert
+`yaml.Node` trees, constructs the exact operation-specific candidate itself,
+checks an explicit AST delta and performs secure CAS persistence. Root never
+calls `adapter.ParseProxy`, `executor.ParseWithBytes`, `config.Parse*`, provider,
+rule-adapter, TLS key loader, or caller-directed executable/path handling.
+Protocol-specific semantic validation runs in a separate, independently
+sandboxed non-root validator process. Runtime apply remains in `fivegpn`.
 
-**Proposed, pending separate review:** a tiny fixed-purpose root broker on a
-filesystem Unix stream socket. It accepts one bounded versioned JSON request per
-connection from exactly the current `fivegpn` service UID checked against
-trusted local account resolution and kernel `SO_PEERCRED`. It implements a
-closed enum of preview/import/update/delete/list/fallback get/set operations
-only. It has no generic method dispatch, no command/path argument, no YAML file
-write operation, no secret/listener/controller/credential patch, and no caller
-selected file.
+This replaces the initial ADR's incomplete field allowlist approach:
 
-The existing `5gpn/nodes.Store`, YAML projection/validation and durable
-node-transaction helper are reused/refactored behind a narrow library API, not
-spawned as `5gpn-nodes` with caller-supplied flags. The existing root CLI stays
-for deliberate local operator use but is not the broker transport. The broker
-must independently apply strict root config inspection and security checks;
-peer authorization is necessary but not sufficient. Do not rely on a request
-having come from the web API.
+1. `/run/5gpn` is **root:fivegpn 0750**, socket **root:fivegpn 0660**. A root
+   0700 parent prevents service traversal and is not a viable alternative.
+2. Fallback UI retains its existing `group` field spelling but means a **real
+   leaf proxy**, not a proxy group. DIRECT is discussed precisely below: the
+   actual current backend rejects it, despite the parent describing desired
+   leaf/DIRECT semantics. Do not silently accept selectors or change the API.
+3. Full single-node YAML and credentials in an already authorized `NodeView.Config`
+   remain available. Credentials are not themselves a privileged operation.
+   Logs/errors/metrics still redact secrets; normal authorized API responses
+   must not silently lose existing fields. Arbitrary *whole-config* YAML write
+   remains prohibited; a bounded YAML node payload is expressly permitted.
 
-The current store generates a whole document from a YAML AST and validates via
-`executor.ParseWithBytes`. It preserves untouched AST features but serializes
-them. That is not an adequate privileged parser policy by itself. `NodeView.Config`
-is full YAML and may contain arbitrary adapter properties. Outbound adapter
-options include private-key/certificate fields and file references. Some proxy
-features refer to providers/groups/other nodes. `adapter.ParseProxy` validation
-can decode a static node; it does not prove that all path-bearing fields are
-safe, that configuration references remain safe, or that privileged parsing is
-side-effect-free. The node editor therefore cannot receive a generic `config`
-YAML write authority at root based on current DTO validation alone.
+**Feasibility conclusion:** noninterpreting persistence can preserve opaque node
+fields without giving them root interpretation, provided all subsequent root
+consumers obey the same boundary. Current source has subsequent root CLI and
+installer full-parse paths that violate this condition. That is a concrete
+cross-lane implementation prerequisite, not a reason for an indefinite field
+allowlist exercise. Without fixing those paths, the broker is NOT safe to ship.
 
-## Lightweight solutions preflight
+## 2. Existing solutions preflight / reusable pieces
 
-1. **Existing local root node helper:** `5gpn/nodes` + `5gpn-nodes` is a usable
-   domain library/one-shot local CLI. It already has strict imported-node
-   validation, revision CAS, flock, no-follow/single-link checks, backup and
-   fsync/atomic rename. Its store is reusable, but its CLI accepts a file path
-   for an explicitly local operator and is not a safe socket protocol. The
-   store currently preserves every accepted proxy YAML field/bytes in `NodeView`
-   and full config, so root broker integration needs new field/side-effect
-   constraints and parser sandboxing before delegating edits.
-2. **Fallback:** `5gpn/api/fallback.go` changes the last `MATCH` target, but its
-   old persistence uses `ReadFile/Stat`, nonexclusive backup write, best-effort
-   chown, tmp+rename without CAS lock, no-follow/single-link, staged fsync or
-   directory fsync. It is not reusable as privileged persistence. Reuse the
-   terminal-MATCH AST transform; place it behind the same root lock, root
-   inspector, strict allowed-diff validation and hardened persistence library.
-3. **systemd socket:** no existing 5gpn AF_UNIX socket/peercred writer or generic
-   `SO_PEERCRED` framework exists in this repository/unit tree. The local
-   systemd 257 man pages confirm filesystem `ListenStream`, `SocketUser`,
-   `SocketGroup`, `SocketMode`, and `Accept=no` listener activation are
-   supported. `SO_PEERCRED` is available through the pinned `x/sys/unix` Linux
-   API. `Accept=no` is recommended for a single daemon handling bounded accepted
-   connections; `Accept=yes` creates a template instance per connection and is
-   not recommended for a new daemon. Socket activation is only transport/lifecycle
-   plumbing; it does NOT replace credential validation in the process.
-4. **Why not another root architecture:** rootImmutableBase + service-owned
-   overlay would require a new effective-config parser/merger, conflict detection
-   with root CLI/installer writes, merged revisions, secrets and fallback split,
-   inspection semantics, crash recovery and migration. It broadens runtime read
-   logic and duplicates YAML formats. It is a valid option if opaque proxy fields
-   must remain arbitrary, but is more invasive than a typed broker and requires
-   operator choice. Do not implement both.
-5. No paid or external broker/library is needed. Existing Go YAML parser,
-   `x/sys/unix`, node domain library and systemd socket activation suffice. The
-   new trust boundary and operation contract would be custom product code, so
-   require peer/security review rather than claiming dependency reuse makes it
-   safe.
+- `5gpn/nodes` already supplies AST node edits, URI/Base64 conversion, revision
+  checking, flock and durable save primitives. Reuse after separating pure
+  transforms from `import.go`'s two `adapter.ParseProxy` calls and `store.go`'s
+  `validateCandidate` -> `executor.ParseWithBytes`. Do not call today's Store
+  import/update/delete wholesale as root. Current local CLI is not an RPC API:
+  it accepts operator paths and crosses the parser boundary.
+- `5gpn/api/fallback.go` provides the terminal MATCH transform but weaker
+  persistence (no shared CAS lock, nofollow/single-link checks, file/dir fsync;
+  best-effort ownership). Reuse the transform only, behind shared persistence.
+- Linux `x/sys/unix` has `SO_PEERCRED`, `Ucred`, `GetsockoptUcred` in the pinned
+  dependency. Local systemd 257 manuals document filesystem `ListenStream`,
+  `SocketUser/Group/Mode`, `Accept=no` and socket activation. No in-repo broker
+  exists. Parent-reported systemd 259.9 on another host is not locally verified.
+- systemd can start a **distinct validator service with User=/Group= set before
+  exec**, read-only mount sandbox and no network; this avoids building a custom
+  root subprocess launcher or giving broker a systemd control API. See §6 for
+  the exact recommendation and its cost. No paid platform required.
+- Before choosing a custom broker, these existing built-ins/libraries were
+  inspected; no generic external root executor is needed. The initial network
+  search failed, so no external official-project survey completeness is claimed.
+- Root immutable base + service overlay would preserve opaque options too, but
+  needs a new effective-config merger, split secret/fallback semantics, effective
+  revision/inspector/installer compatibility and crash recovery. It is more
+  invasive and does not by itself stop a later root `mihomo -t` from interpreting
+  the combined result. Prefer the narrow broker if subsequent root consumers
+  can be changed; do not implement both.
 
-## Threat model and hard precondition
+## 3. Threat model and required invariants
 
-The broker's principal is a compromised or malicious `fivegpn` process, not
-merely an honest web handler with malformed fields. This matters because it
-already executes as a network-facing daemon and can attempt arbitrary socket
-requests. The `fivegpn` account is trusted only as a distinct local service
-principal, **not** as root.
+Assume the network-facing `fivegpn` daemon is compromised. Socket access is not
+proof that a human approved each operation. Existing authenticated API/session/
+CSRF protection remains required but is outside broker authorization.
 
-A credential leak through the website (XSS), API bearer secret, control UI,
-CSRF, or compromised daemon lets an attacker exercise exactly the broker's
-allowed operations. This ADR's socket adds no independent human authorization:
-origin/web session auth and CSRF policy still matter. Broker mutation authority
-must be limited to audited safe configuration changes. If arbitrary accepted
-proxy bytes can cause code execution, file disclosure, unsafe root-side network
-requests or writes, this design is rejected.
+Root authority is exactly: read one fixed root-owned config, preserve the
+protected AST, modify static proxy entries plus mechanically necessary `Proxies`
+selector member names, or replace only the final MATCH target; create fixed
+backup/lock/temp files in the same fixed tree; commit atomically. No request
+can choose paths, command, environment, file owner/mode or top-level settings.
 
-Pre-implementation proof gate: run an exact binary/parser audit and adversarial
-fixtures for every permitted static proxy type, every accepted nested field,
-file/URL/provider reference, YAML anchor, alias and merge key; determine if
-parse/validation itself reads files or starts provider goroutines / dials. Run
-root parsing in a systemd sandbox with no network AF_INET/AF_INET6/AF_NETLINK,
-private temp, read-only host root, no credentials, no providers enabled, no
-listeners, no hooks, no arbitrary executable, and only narrowly needed config
-read plus fixed root write directory. If exact validation needs network or
-arbitrary host file reads, do not simply widen sandbox. Reconsider DTO/overlay or
-abandon the broker. Parsing all global providers or applying a config in root
-is prohibited.
+An opaque `certificate: /root/...`, `private-key`, `plugin-opts`, `dialer-proxy`,
+URL, or unknown nested field is **data to root**. It does not become safe because
+it is a string, but root never interprets it. It may be interpreted only by the
+sandboxed validator or the existing restricted runtime identity. Root must not
+turn low-privilege chosen data into a later privileged operation. This includes
+installer checks, local CLI, backup inspection, configguard and upgrades.
 
-## Socket and authorization protocol
+No arbitrary YAML includes, custom tags, aliases/anchors/merge keys or dynamic
+field hooks in root's accepted tree. Plain YAML maps require unique string keys;
+sequences and bounded standard scalar tags only. These syntax restrictions
+prevent crossing a node subtree boundary via references or parser ambiguity.
+Existing import already rejects node anchors/aliases. If an existing operator
+config uses cross-scope aliases/merge keys, fail closed and identify the exact
+unsupported construct; do not flatten/drop it silently. Normalization requires
+an explicit root-reviewed migration, not Web RPC.
 
-### Fixed endpoint and lifecycle
+## 4. Socket, identity and protocol
 
-Proposed socket: `/run/5gpn/config-writer.sock`, parent `/run/5gpn` created as
-root-owned mode 0700 (or a carefully justified 0750). Socket owned `root:fivegpn`,
-mode `0660`, no symlink or preexisting unknown inode. Root `.socket` uses only
-fixed `ListenStream`, `SocketUser=root`, `SocketGroup=fivegpn`, `SocketMode=0660`,
-`Accept=no`, rate/queue limits; no TCP or inherited network socket. Service
-verifies activation fd type, family, socket inode/path, and accepts only AF_UNIX
-stream. If the listener is created directly instead of systemd-activated, the
-same root dir, umask, unlink/no-follow/race-safe creation and metadata checks are
-required; never bind an attacker-controlled path.
+### Filesystem access and exact peer identity
 
-For every accepted connection, before reading the request, call Linux
-`GetsockoptUcred(fd, SOL_SOCKET, SO_PEERCRED)` and compare **kernel peer UID** to
-the numeric UID obtained at broker start from trusted NSS account `fivegpn`.
-Require exact configured service account and a valid stable UID. Do not trust
-claimed JSON UID, supplementary group or socket filesystem access alone. Check
-peer PID only for bounded audit diagnostics, not as authorization. Ensure the
-UID cannot be reused by unrelated accounts through installer identity exclusivity
-and fail closed if the account mapping changes/disappears; restart broker to
-refresh identity, never accept a request on mismatch. Broker must not have its
-socket FD leaked/duplicated to untrusted children. Root socket ACLs are not an
-alternate auth path. A systemd-delivered listener plus chmod is not an
-`SO_PEERCRED` check.
+Fixed public broker socket `/run/5gpn/config-writer.sock`:
 
-At most one request then response per accepted stream. Frame with 4-byte
-big-endian length (rather than reading unbounded JSON to EOF); reject 0 or >1 MiB
-before allocation, read exact frame, reject trailing bytes/additional request,
-unknown fields/version/op, duplicate JSON keys, invalid UTF-8, excessive string
-or array lengths, and trailing JSON. Set read/write deadlines (proposed 10s per
-request, hard 30s whole connection), bounded concurrent requests/queue (proposed
-4 in flight, 16 queued; overflow refuse/busy), bounded per-peer rate (proposed
-30 requests/min, burst 10). No caller-controlled timeout or path. Response has
-fixed envelope `{version,ok,code,message?,revision?,result?}`; cap egress (proposed
-1 MiB), redact parser paths/secrets, and return no panic/trace/path details.
-Request-level `preview` may take longer but still obeys deadline and parser
-sandbox. No streaming import chunks. Atomic request is one operation.
+- `/run` and every ancestor trusted root-owned, non-service-writable; fixed
+  `/run/5gpn` root:fivegpn **0750**, no ACL granting extra writers.
+- Socket root:fivegpn **0660**, `Accept=no`, fixed `ListenStream`; group has
+  directory r-x (traverse) but no write/unlink/create authority. The socket's
+  write bit allows connect; directory x is independently required.
+- Isolated local DAC probe on 2026-12-21 used temporary root:GID65534 directory,
+  root:GID65534 0660 Unix socket and child UID/GID65534 with groups cleared:
+  0700 -> `stat` EACCES/13; 0750 -> stat succeeds and socket W access true.
+  This verifies DAC traversal/access only, not production identity, actual
+  broker connect/authentication, activation or end-to-end behavior.
+- Per accepted connection, `SO_PEERCRED` kernel UID must equal the startup
+  trusted numeric `fivegpn` account UID, not JSON UID, group or asserted PID.
+  Check account identity has not changed before accepting authority; NSS/account
+  reconciliation must not reassign UID to another user. Deny root on this
+  service socket as well: offline root CLI is a separate deliberate path.
+- Listener fd must be the expected AF_UNIX stream/listening endpoint with fixed
+  path/inode/owner/mode; reject unexpected activation descriptors. No TCP/abstract
+  socket alternative. Never delete an untrusted preexisting path. Only systemd
+  manages lifecycle; daemon cannot replace socket/unit/binary or parent dir.
 
-JSON schema is closed:
+One length-prefixed JSON request per connection, one response, then close.
+Proposed frame cap **8 MiB** accommodates escaped 1 MiB node text plus JSON/view
+expansion; decoded import/update content <= existing **1 MiB**, entire saved
+config <= **16 MiB**, <= **512 static nodes**, <= **256 bytes/name**. Syntax
+parser budgets: depth 32, 100,000 YAML/JSON tree nodes, max scalar 1 MiB; reject
+before recursive processing exceeds budget. Final serialized candidate must fit
+config limit. Response cap must preserve a full allowed node view: **128 MiB**
+worst-case JSON escaping envelope for <=16 MiB config, streamed under accounting
+without unbounded duplication. Heavy response cap and memory limits require a
+measured implementation test; do not silently truncate config/credentials.
 
-- `list {}`: safe node projection and raw revision; must not return raw secret,
-  credentials or generic whole config. Current NodeView.Config is therefore not
-  sent over RPC until a safe projection is designed.
-- `preview {revision,content}`: max existing 1 MiB input. Validate as static-node
-  import using audited DTO allowlist; return proposed names/types, sanitized
-  server/port and candidate revision, never a full secret-bearing candidate.
-- `import {revision,content}`: same content restrictions, revision CAS.
-- `update {revision,name,node}`: fixed current node name + exact typed node
-  fields. Never arbitrary full YAML. Must preserve existing accepted fields or
-  reject unsupported unsafe types explicitly; do not silently discard options.
-- `delete {revision,name}`: exact name + revision CAS; reference integrity
-  (dialer-proxy, providers and any other references) must be exhaustive.
-- `fallback.get {}` and `fallback.set {revision,group}`: set can only replace
-  the terminal `MATCH` adapter with DIRECT/one existing permitted selectable
-  group according to UI semantics. No insertion/deletion/reordering of other
-  rules; no alternate rule file/list or text payload.
+Proposed 10s IO deadline / 30s wall budget, 1 mutation/validation in flight,
+4 queued accepted requests, backlog 16; 30/minute per authorized peer, burst 10.
+Closed JSON envelope, duplicate keys/unknown RPC fields/version/op/invalid UTF-8,
+trailing JSON/multiple frames, truncation and overflow rejected. Opaque unknown
+**node YAML keys are different from unknown RPC control fields** and are kept.
+If a valid config exceeds newly proposed depth/count budgets, report explicit
+compatibility conflict; no silent edits or fake success.
 
-No generic JSON patch, path, YAML, command, flags, environment, config root,
-secret, listener, provider, rule body, executable, socket name, symlink target,
-backup name or override field. Unknown fields and duplicate keys are fatal.
+### Typed operations, existing external contract preserved
 
-### Node field allowlist is not yet complete (blocking sub-design item)
+`version=1`, bounded request ID, operation-specific JSON object:
 
-The current frontend sends `NodeView.Config`, and the store preserves arbitrary
-valid proxy type option YAML: credentials, certificates/private keys, `dialer-proxy`,
-proxy-provider/group references, TLS/transport nested objects and protocol-specific
-extensions. Broker caller is the daemon and can send more than the browser's
-current UI, so an API-layer form restriction alone is insufficient. Whole-node
-validation by `adapter.ParseProxy` is not a side-effect audit. Rejecting an
-allowed property on update can break editing existing entries; stripping it is
-not acceptable.
+- `nodes.list {}` -> existing revision/group/Nodes, including full `config` YAML
+  for each static node; only same authenticated management endpoint exposes it.
+- `nodes.preview {revision,content}` / `nodes.import {revision,content}` ->
+  existing supported URI/Base64 or node YAML import forms. Worker converts and
+  validates nodes; root receives bounded concrete node trees, verifies allowed
+  changes and constructs its own candidate. Top-level import wrapper may have
+  `proxies` as current importer accepts; other keys cannot become config edits.
+- `nodes.update {revision,name,content}` -> **full single-node YAML**, not a
+  reduced DTO. Preserve current rename, duplicate-name, membership and dependency
+  behavior. No request-supplied whole config/candidate trusted as write authority.
+- `nodes.delete {revision,name}` -> exact named deletion with conservative
+  known reference checking; no generic patch.
+- `fallback.get {}` / `fallback.set {revision,group}` -> keep existing field
+  name `group` and response shape. Target class is real leaf, not select,
+  fallback, URLTest, load-balance, relay, REJECT, DNS, PASS or GLOBAL. Only the
+  last MATCH target changes; guards and all other rule fields remain equal.
 
-Before implementation, inventory every proxy type and all options that are safe
-for privileged parse and persistent state. Preserve full existing node data
-internally by semantic diff of old and candidate AST: changes must touch only
-the exact node projection and one Proxies membership list; untouched YAML,
-credentials and extensions must remain byte/semantic-equivalent under the
-chosen canonical encoder. Restrict type set/fields or route privileged parsing
-through the no-network sandbox. For path-like keys, decide field-by-field:
-server `path` may be protocol URL path while cert/key fields are host filesystem
-paths. Do not apply a naive ban on key names. Safer initial policy may forbid
-all file-backed cert/key/auth types from CRUD until a separate safe path root is
-defined, but that changes previously accepted proxy types and needs explicit
-operator product agreement. A narrower DTO must be generated/hand-reviewed per
-stable protocol, and compatibility tests must state what users can no longer
-import/edit. This ADR intentionally does not claim that proxylist-only structural
-diff alone makes root `adapter.ParseProxy` safe.
+**DIRECT discrepancy, verified not guessed:** `5gpn/api/fallback.go` currently
+sets `isFallbackGroupAvailable=tunnel.IsClientRouteProxy`; `publishEgressProxyNames`
+excludes `name==DIRECT`, and `clientRouteProxySelectable` excludes `C.Direct`.
+Therefore exact `6d238fc` backend fallback PUT rejects DIRECT. Parent describes
+leaf/DIRECT as the product intent. Recommendation: retain the wire/API spelling,
+explicitly add the narrow DIRECT case if parent confirms that intended correction;
+never add groups. Until confirmed, implementation must not claim DIRECT already
+worked. Provider-generated leaves may appear in live leaf catalog; worker must
+validate an exact immutable runtime catalog snapshot/revision or reject stale
+membership. Root checks target is a bounded scalar and worker approves its class;
+no root provider initialization or network to discover dynamic targets. A catalog
+asserted by a compromised daemon is not independent semantic evidence. Worker
+can classify static targets from the fixed snapshot offline; provider-only names
+need verified preexisting RO provider snapshot bound to the same revision, or
+only runtime availability validation with an explicit scope label. Do not fetch
+providers or silently exclude previously selectable provider leaves.
 
-Provider/group definitions are never written by RPC. Existing providers stay
-untouched. Candidate full config parse must not fetch or start any provider,
-open file-bearing provider paths outside an approved root, run executable/plugin
-hooks, bind listeners, or apply a config as root. Ensure a proxy field cannot
-reference an attacker-chosen proxy/provider/file to induce privileged behavior.
-Where current parser cannot validate dry-run without such side effects, move
-validation to the unprivileged daemon with shared pure parsing and have root
-broker perform only safe structural/reference checks; broker must not instantiate
-remote adapters. Candidate runtime config load is already done by unprivileged
-mihomo after commit.
+Wire exposes bounded errors and existing authorized node config, never root
+full-config/controller secrets/backup files. Audit logs: operation, peer UID,
+request ID, baseline/candidate hash, result; no payload, credentials, certificate,
+full error trace or path. Disable coredumps for all three processes. Existing
+credential visibility is retained, not expanded to new HTTP principals.
 
-## Fixed filesystem and locking contract
+## 5. Root noninterpreting AST-delta proof
 
-Broker internal paths are compile-time constants only; never derived from a
-request/config field. On each request/transaction:
+Root owns the baseline, transformation and final bytes, not a worker-produced
+whole config. Root uses YAML **syntax nodes only**, no `Decode` into structs with
+custom unmarshalling. Bounds/duplicates/tags/references checked before descent.
 
-1. Open fixed config directory via no-follow directory fd; verify canonical
-   expected path, root UID, exact expected `fivegpn` GID/mode and no symlink.
-   Verify `config.yaml` regular, no symlink, link count 1, owner UID 0, group
-   expected service group, mode 0640 (or stricter), bounded regular size and
-   root inspector-v2 metadata rules. Recheck inode/path/metadata after opening.
-2. One service group-wide persistent flock opened `O_NOFOLLOW|O_CLOEXEC` with
-   `O_CREAT|O_EXCL` when new; verify root/group/mode 0640, nlink 1 and same
-   inode/path after lock. Broker process itself owns lock; no tmp lock file
-   removal race. The unprivileged daemon must **not** open or own the lock.
-   Existing offline root CLI and installer must use this same lock/refactor or
-   stop writes while broker runs. Otherwise CLI/installer bypass the broker's
-   mutex and CAS TOCTOU; revision alone cannot serialize a compare-then-rename
-   against another root writer. Coordinate broker/CLI/installer drain before
-   upgrading; no overlapping old writer.
-3. Under the lock, securely read current raw config and verify its requested
-   full SHA-256 revision. Parse exactly one bounded YAML doc, reject duplicate
-   keys, anchors/aliases/merge keys in touched scopes, malformed tag shapes,
-   duplicate node names and dangling references. Verify allowed-diff invariant
-   on a deep copy before writing. `fallback.set` modifies only terminal MATCH
-   scalar adapter. Node operations modify only proxies sequence and Proxies
-   member sequence, with reference integrity across every proxy/provider/rule
-   field documented by current Mihomo parser.
-4. Stage backup and candidate with `openat` under fixed dirfd, `O_CREAT|O_EXCL|
-   O_NOFOLLOW|O_CLOEXEC`, mode 0600 while staging, root owner and expected group;
-   regular/single-link checks, bounded writes, fchown root/group, chmod final
-   exact mode, file fsync, readback/hash+parse/diff verification. Candidate's
-   validation must satisfy the no-network/root-parser gate above. Publish dated
-   immutable backup with fixed prefix/capped retention only after operator
-   retention decision. Backup should be root:root or root:service 0640 according
-   to defined recovery/read visibility; UI cannot choose/delete it. No overwrite
-   of an existing backup path; reserve unique random suffix with `O_EXCL`.
-5. Re-open/recheck live config identity and full revision immediately before
-   rename. `renameat` staged file over fixed `config.yaml` within same directory;
-   fsync directory; open final path no-follow and verify root metadata, nlink,
-   exact content revision and reparse/diff. A crash or fsync/readback ambiguity
-   is an explicit `commit_unknown` result and critical broker health event, not
-   a claim of rollback/success. Preserve last committed backup for manual root
-   recovery. Never silently chown an unexpected original or overwrite unsafe
-   inode.
-6. Final fsync failure after successful rename cannot promise previous file
-   was not installed. Return `commit_unknown` with old/new revision and durable
-   recovery backup marker; do not blindly retry RPC. A new request first reads
-   state with current revision. File/dir fsync order and platform filesystem
-   guarantees must be tested on supported deployment filesystem. Symlink,
-   hardlink, rename-race or owner/mode change aborts before replacing target.
+For baseline B and candidate C under exact revision CAS, define protected
+projection P = all top-level entries except `proxies`, plus all `proxy-groups`
+fields except exact `name: Proxies` group's `proxies` scalar-name sequence;
+for fallback only the target field of the last MATCH scalar is exempted.
+No operator can choose this projection. Each operation uses a narrower delta:
 
-Strict root inspector must approve the final same root-owned file. The broker
-must not weaken `configinspect`; ideally share a read-only safe-file-open/parser
-library so it cannot drift. Its own sandbox may need writes to fixed
-`/etc/5gpn/mihomo` despite daemon's `ProtectSystem=strict`; grant only that path,
-not `/etc`, home, `/run` broadly, shell config, cert/CA tree or app assets.
+- Import: append validated nodes and unique new names to `Proxies` membership;
+  old nodes identical. Update: replace exactly one selected node, preserve every
+  other node, update only mechanically required membership name on rename.
+  Delete: remove exactly that node and its member name, no other changes.
+- Fallback: proxies/groups identical; root locates last MATCH itself and replaces
+  its adapter token only, preserving other tokens. Existing transform rewrites
+  `MATCH,<target>`; do not silently discard extra tokens if present: preserve
+  validated suffix or report unsupported format explicitly.
+- No deletion/reordering of guarded rules or provider/group/listener/secret/TLS/
+  controller/root extension settings. Any other difference rejected regardless
+  of worker response. No caller-chosen path, backup, owner, template or mode.
+- Unknown fields **inside one node** survive exactly in the syntax tree including
+  scalar tags/values and nested structure; root never branches on their meaning.
+  `name` and `type` are structural identities, existing protocol defaults such as
+  `proxy-protocol:false` remain explicit. Unrelated opaque fields are untouched.
+- Serialize then parse as inert AST again, recheck P and exact delta; duplicate
+  keys, alternate scalar tags and aliases cannot reinterpret a proxy value as a
+  top-level key. Formatting/comments may change as current store already does;
+  AST tag/value/order comparisons, not textual substring diff, establish scope.
 
-## Save, live apply and consistency
+What this proves: node text cannot change the protected root controller fields
+or root-selected filesystem target through YAML structure. It does **not** prove
+protocol correctness, safe runtime network targets, arbitrary future root decoder
+behavior or parser memory safety. yaml.v3 itself remains trusted root attack
+surface; fixed budgets, memory/CPU limits and fuzzing are mandatory.
 
-Existing API writes disk then calls `applyCurrentConfig` in-process and returns
-500 if reload fails, leaving saved config changed. A broker cannot safely invoke
-a root reload or privileged command, and systemd restart is not part of the
-RPC. Proposed protocol response distinguishes:
+Reference policy is separate from privileged side effects. Preserve `dialer-proxy`
+and supported provider/group references; semantic worker validates known refs,
+cycles and rename/delete integrity across the full read-only snapshot, without
+fetching providers. Root performs known purely structural checks too. Unknown
+fields may contain references invisible to today's dialect; retaining them is
+possible but proving arbitrary unknown reference semantics is not. Keep current
+pinned-dialect behavior; do not promise exhaustive future reference validation.
+A future runtime version teaching a formerly opaque field new semantics needs
+review/version negotiation before enabling its broker. No capability wildcard
+"all future fields safe" is claimed.
 
-- `saved_revision`: broker has durably atomically saved and verified YAML.
-- `runtime_revision`: only daemon reports it after *unprivileged* parse/apply
-  success. Broker never claims it.
+### Why opaque proxy fields do not currently change configinspect behavior
 
-Sequence: daemon asks broker preview/commit at expected revision; broker returns
-`saved_revision` only after durable commit. Daemon then reads that exact raw
-revision, parses/applies with normal unprivileged executor. If apply succeeds,
-UI receives both revisions equal. If it fails, UI receives `saved=true`,
-`runtime_revision=old/unknown`, explicit `reload_failed`, and current saved
-revision; do **not** roll disk back automatically because a changed configuration
-may contain deliberate secrets/options and another client could have committed
-since. Preserve prior known-good backup; operator corrects or restores with a
-separate exact root-reviewed action. The API must not send a second commit on
-network timeout: query/read current revision first, return already-saved result
-if candidate hash matches, otherwise conflict.
+At this base, `5gpn/configinspect/Inspect` calls `config.UnmarshalRawConfig`,
+then projects controller fields and invokes `route.ValidateManagedConfig`.
+`RawConfig.Proxy` is `[]map[string]any`: proxy values are not decoded into
+adapter option types and do not run `ParseProxy`. The controller projection uses
+only protected top-level `external-controller*`, `secret`, `tls.*` and UI fields.
+`ValidateManagedConfig` checks scalar values; it does not load TLS files.
+`UnmarshalRawConfig` calls `age.DecryptBytes`, which returns plaintext unchanged
+unless the whole input starts with its armor header; broker accepts only one
+plain YAML mapping. No node string can turn into that entire document prefix.
+This is a source-level call-path result, not syscall-traced certification.
 
-Cross-client CAS must cover all writers: broker node and fallback ops, CLI, shell
-installer/reseed, startup update. Root CLI should call the same transaction
-library and flock; installer runs only while daemon and broker are quiesced or
-uses root-owned lock. Existing API stale revision is preserved as 409.
+Keep configinspect and file metadata guard unchanged; do not invoke full config
+parse to "strengthen" it. For broker itself use the inert protected projection
+validator rather than importing the broad runtime constructor graph. Source
+changes to RawConfig/custom YAML methods, inspector, startup, installer or CLI
+require re-audit. Cross-scope aliases/merges cannot smuggle node data into the
+controller projection because they are disallowed. Add regression fixtures with
+all path-like proxy keys and assert unchanged inspector output/no extra opens.
 
-## systemd privilege and sandbox sketch (not unit-ready)
+## 6. Independent non-root semantic validator
 
-Two small system units and one target:
+Recommendation: a fixed **systemd-managed non-root validator worker**, e.g.
+`5gpn-config-validator.service`, separate UID `fivegpn-validator`, primary group
+with only exact runtime-readable assets, no supplementary groups by default.
+This is a child process of the service manager, not forked from the potentially
+compromised daemon and not a custom root launcher. It satisfies independent
+privilege separation while adding one unit/process. If a literal broker-spawned
+subprocess is required instead, a fixed audited pre-exec credential/namespace/
+capability launcher would be needed; do not build that implicitly.
 
-- `fivegpn-config-writer.socket`: fixed AF_UNIX stream only; root-owned
-  `/run/5gpn`; socket root:fivegpn 0660; bounded backlog; `Accept=no`; no IP
-  listener; no service UID execution; restart-safe stale inode handling.
-- `fivegpn-config-writer.service`: dedicated root process, `User=root`,
-  `Group=root`, `NoNewPrivileges=yes`, empty `CapabilityBoundingSet=` if code
-  can do path operations as root without capabilities, no AmbientCapabilities,
-  `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `PrivateDevices=yes`,
-  `PrivateNetwork=yes`, `RestrictAddressFamilies=AF_UNIX`, `ProtectKernelTunables=yes`,
-  `ProtectKernelModules=yes`, `ProtectKernelLogs=yes`, `ProtectControlGroups=yes`,
-  `RestrictSUIDSGID=yes`, `ProtectProc=invisible`, `ProcSubset=pid`, `LockPersonality=yes`.
-  `ReadOnlyPaths=/etc/5gpn/mihomo` plus exact `ReadWritePaths=/etc/5gpn/mihomo`
-  (systemd overlapping mount exception must be reviewed on actual 259.9); access
-  only required `/run/5gpn` socket activation fd. No network, no `Exec*` escape,
-  no root CLI subprocess, no cert/CA/home/provider path write. Resource limits:
-  small `MemoryMax`, `TasksMax`, `CPUQuota`, `LimitNOFILE`, `RuntimeMaxSec` per
-  service run, `StartLimit*`, bounded socket concurrency and kill timeout.
-- Mihomo remains `fivegpn`, retains CAP_NET_BIND_SERVICE only and no socket
-  listen outside AF_UNIX additions that are already needed. It can connect to
-  exactly this fixed socket; ReadWritePaths does not grant the config writer's
-  authority. Broker cannot control the daemon or arbitrary systemd unit.
+Internal reverse-connect socket `/run/5gpn-config-validator/validate.sock`:
+parent root:fivegpn-validator0750, listener root:fivegpn-validator0660, no daemon
+access. **Root broker/systemd owns the listening endpoint; worker connects out.**
+Broker on accept checks exact validator UID via kernel SO_PEERCRED; worker on
+connect checks peer UID0. Isolated temporary-socket probe on 2026-12-21 with
+root listener and client UID/GID65534, supplementary groups cleared, observed
+server sees client UID65534 and client sees listener UID0. No units or production
+accounts were created. This confirms the primitive/direction, not worker sandbox
+or systemd integration. This avoids falsely assuming a root-created activated
+listener will present the service UID to its connecting client. Broker verifies
+worker build/dialect and one bounded request per worker lifetime; no request
+may supply a worker address or process ID. Exact approved UID is exclusive, not
+a group-only trust rule. Compromised daemon cannot impersonate the validator.
 
-User/GID lifecycle: installer must verify fivegpn account is exclusive, UID is
-stable and group identity recorded, verify the fixed socket and parent after
-activation; fail closed on collisions, aliases or group/account reconciliation.
-Broker resolves UID from trusted OS account database at startup and checks
-`SO_PEERCRED` every connection. Restart/service-manager ownership must not be
-changed by the requesting daemon.
+Systemd starts the fixed non-root validator (not on arbitrary caller command);
+it connects to the reverse listener, accepts one job, returns one bounded verdict
+and exits. Bounded Restart=always/RestartSec/StartLimit policy supplies a fresh
+worker; broker waits only within its deadline and otherwise fails closed. Start
+broker listener before worker via explicit unit dependencies. Idle worker waits
+without exiting; restart backoff/limits are sized for the advertised request
+rate. No infinite restart storm or persistent warm globals; resource accounting
+includes restarts. Verify both peercred directions on actual Linux before ship.
+This is not a generic root exec or systemd-control RPC.
 
-Unit names, service UID/group access, socket mode, rate limits, retention,
-resource caps and actual systemd mount combinations require operator/security
-review and `systemd-analyze verify` in a future implementation change. Parent
-reported OS/systemd 259.9; do not infer its live host state from this design.
+Worker identity and sandbox established **before any candidate parsing**:
+`User=fivegpn-validator`, `Group=fivegpn-validator`, empty capabilities/ambient,
+`NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, private devices/
+temp, private network, AF_UNIX only, no INET/INET6/NETLINK, no writable config/
+backup/lock/socket dir, no access to broker socket, no root CA/ACME/host secrets,
+read-only trusted executable/parent dirs. Read-only **minimal root image/mount
+allowlist** is required: ProtectSystem=strict alone still permits reading host
+files. Fixed approved certificate/provider assets may be mounted RO only if
+already available to runtime. System calls exec after startup, socket creation
+for external networking, namespace/uid changes and file writes denied; cgroup
+CPU/memory/task/FD/output/time caps, no child processes. AF_UNIX alone is not
+sufficient: hide all unrelated host Unix sockets. No external services/DNS.
 
-## Error model
+Broker sends bounded immutable baseline, operation/node input and catalog
+revision through framed pipe/socket data, not filesystem paths. Worker parses
+URI/Base64 and full node mappings with current known protocol dialect, performs
+adapter validation and pure reference checks; **not** full `ParseRawConfig`
+(provider/rule/global construction is unnecessary). Reply binds baseline hash,
+operation, exact normalized-node hash, dialect/build identity and verdict.
+Broker recomputes all hashes and AST scope; never accepts a worker-provided
+arbitrary file/write/whole candidate. Worker cannot certify different bytes;
+broker disconnect/timeout/build mismatch => no commit. Independent validator
+avoids trusting a success boolean supplied by the daemon.
 
-Closed codes: `invalid_request`, `unauthenticated_peer`, `too_large`, `busy`,
-`revision_conflict(current_revision)`, `config_unsafe`, `unsupported_field`,
-`dangling_reference`, `validation_failed`, `write_failed`, `commit_unknown`,
-`saved_reload_pending`. Never include raw input, credentials, secret YAML or
-private paths in wire errors/logs. Log fixed operation ID, peer UID, request
-nonce, old/new content hashes and result code only. Nonces are bounded and not
-an authorization factor. Never return a filesystem path to the web client.
+Full runtime parsing/apply still happens as existing `fivegpn` after save.
+Offline node constructors may spawn internal goroutines or attempt I/O: sandbox
+must deny side effects, close adapters, kill bounded worker on timeout; persistent
+worker caches/globals are not carried across validation requests (one worker
+lifetime per bounded transaction is preferred, using systemd instance policy
+reviewed for resource limits). If existing constructors need writes/network to
+validate an otherwise legitimate option, do NOT widen privileges. Add a pure
+schema/reference validation path for that case, defer environment-dependent
+checks to unprivileged runtime apply and report `validation_scope=structural`.
+This preserves fields but cannot promise fully working connectivity pre-save.
 
-## Broker abuse / malicious proxy contents
+## 7. Parser / path / side-effect audit (source findings, not execution proof)
 
-An authorized proxy definition can direct the low-privilege daemon to arbitrary
-network targets and potentially localhost/private/metadata endpoints; this is
-partly intended user routing power, but must not become a root operation. Root
-validation must not dial the proxy's `server`, resolve it using root networking,
-fetch URLs/providers, run `dialer-proxy`, open a user-provided certificate/key,
-write outside the config directory or load a root-level plugin. Broker gets no
-network, host provider files read-only unless exact required fixed references
-are explicitly audited. The runtime daemon remains subject to its own outbound
-safety and private guard. A root parse/schema library that opens `certificate`
-paths can disclose root-readable file contents through errors/timing even with
-no network; therefore field/path analysis and sandbox tests are a release gate.
-Never accept arbitrary `proxy-providers`, executable hooks, listener fragments,
-TLS server blocks, rules, secrets, paths or mihomo root flags over the broker.
+| Path / field family | Observed behavior | Required disposition |
+|---|---|---|
+| `nodes/import.go` convertStrictLine + validateImportedNodes | Two `adapter.ParseProxy(mapping)` calls | Worker only; root syntax validation must not call these indirectly. |
+| `nodes/store.go:validateCandidate` | Sets global home/config, `executor.ParseWithBytes` | Never root broker; split pure transform and persistence API first. |
+| `adapter/outbound/ssh.go:NewSsh`, `private-key` | Inline key else Resolve/IsSafePath then `os.ReadFile` | Worker only, minimal RO runtime-readable assets; no root read permission extension. Inline keys/password/passphrase preserved. |
+| `component/ca/config.go:GetTLSConfig` -> keypair.go loader; outbound `certificate/private-key` | May Resolve/Stat/ReadFile/LoadX509KeyPair, stable file loader | Worker sandbox; cert strings are not banned or logged. Paths outside runtime-readable approved roots cannot be validated as root. |
+| `vmess`/`vless` nested transport, TLS/gRPC/mekya/xhttp; `anytls`, hysteria/tuic/mieru and SS plugin options | Constructors create clients/transports; call closures may dial, some components create background machinery | No root construction; worker offline/syscall limits. Audit dependency constructor behavior in implementation tests, no claim all constructors are inert. |
+| `dialer-proxy`, nested `proxy`, providers/use/members | Names affect references, dependency graph and later routing | Preserve; pure known-dialect integrity checks and stale catalog binding, no provider instantiation. |
+| `config.ParseRawConfig` -> parseProxies/parseRules/providers | Constructs adapters, providers, rules; comments explicitly describe geodata loading/downloading | Prohibited in root broker/validator path; runtime apply unprivileged. |
+| Current configinspect -> RawConfig proxy maps | Data decode, controller-only projection; no proxy constructors | Preserve exact inspector guard; re-audit decoder hooks on upgrade, bounded plain syntax only. |
+| Future unknown node field | No meaning to current root AST path; future runtime may assign one | Opaque preservation, pin dialect/build; no promise of future reference or root-consumer safety. |
 
-Broker request can delete a node referenced from a provider or any unsupported
-place; reference analysis must be complete and conservative. Unknown reference
-field or YAML construct means reject delete/update rather than guess. Full
-proxy config potentially includes secrets: avoid logging, echoing, metrics labels,
-crash dumps and RPC response. Core dumps should be disabled. The daemon already
-has runtime access to config for normal operation; this design does not authorize
-new operator secrets to leave the root broker.
+`certificate` presence is not the restriction; **which process reads which path
+with which authority** is. Web secret view remains current authenticated
+functionality. Unsupported runtime-only assets can yield validation/reload errors
+rather than disappearing from saved YAML. No invented ban on every `path` key:
+WebSocket URL paths are not host paths.
 
-## Migration and rollback
+### Subsequent privileged consumers: concrete blocker outside broker code
 
-Not an automatic schema/installer migration. Future installer/operator transaction:
+Reviewed installer checkout `/root/.openclaw/workspace/tmp/5gpn-moooyo/install.sh`
+(the evidence checkout, NOT a production-state assertion):
 
-1. Back up original config and metadata as existing documented host backup
-   procedure; record raw SHA-256, owner/group/mode/nlink and current runtime
-   revision. No upgrade if unsafe metadata, collision or active ambiguous write.
-2. Stop/quiesce old daemon and all old CLI/installer writers before creating
-   shared-lock semantics. Install broker/root unit and fixed socket ownership;
-   never expose a permissive window. If Web CRUD must remain continuously
-   available, plan maintenance window rather than chmod/chown live YAML.
-3. Verify broker peer UID and auth denial with root/other UID, inspect original
-   root YAML before and after no-op list/preview, compare exact content hash,
-   mode, owner and mtime. Restore active daemon under existing unit; confirm
-   listener, DNS/extension runtime and cgroup gates independently.
-4. Exercise one controlled staging copy: preview -> stale CAS -> valid node
-   commit -> fallback commit -> runtime reload failure -> restart -> backed-up
-   restoration and fsync/crash failpoints. Do not test destructive import on
-   active production config. Record both saved and runtime revisions.
-5. Enable Web writes only after independent reviewer approval, negative tests,
-   package SBOM/build provenance, unit verify and installer rollback test.
+- Lines ~3573 existing-config artifact preflight invokes staged `mihomo -t` on
+  operator config as root; ~4250 preservation check and ~4305 reset-candidate
+  check similarly invoke full parser without privilege drop.
+- Root TUI ~5019/5033/5081 invokes existing `5gpn-nodes import/delete`; current
+  Store validation runs full parser. Even a later root deletion can interpret
+  an opaque node previously saved via Web. A shared flock alone does not fix it.
+- Source also contains existing-config owner rewrite near ~4254; preserving the
+  root-owned contract requires coordinated installer correction, not broker
+  compensating `chown` after every request. No installer edits made here.
 
-Rollback stops socket and broker first, quiesces the daemon, then uses the saved
-root-owned verified backup + exact known revision via existing root procedure;
-never ask the service to roll back privileged YAML. Revalidate root inspector,
-mode, owner, references, config parse and old binary compatibility before restart.
-If restore rename/fsync outcome is ambiguous, keep service stopped and escalate
-to operator. Remove socket/service in reverse only after confirming no new writer
-or lock state; retain audit log and backups per policy. No `chown -R`, blind copy,
-old-schema relabel or surprise service restart.
+Thus **AST-only broker + unchanged root installer/CLI is unsafe as a system**.
+Required minimal implementation scope (after approval): route every managed
+config semantic check to the same non-root worker or execute it with equivalent
+sandbox; leave root metadata/AST checks in root; make all writers share lock/CAS;
+never root `-t` arbitrary service-influenced proxy values. Source audit must cover
+configguard and packaged root scripts, not just this checkout's grep results.
+Unknown unsurveyed consumers are an explicit release gate.
 
-## Negative/security test matrix required before implementation approval
+User decision if this scope is refused: either accept documented restriction of
+path-/side-effect-capable proxy dialect (compatibility loss, not recommended), or
+choose a larger immutable-base/overlay redesign with safe consumers, or accept
+no safe preserved Web-write deployment under the unchanged root consumers. Do
+not claim the current requirements are satisfied by silently removing full YAML
+editing/secret view. **No such product reduction is selected by this ADR.**
 
-### Peer and transport
+## 8. Files, transaction and root inspector contract
 
-- root, unrelated local UID, unknown UID, same group wrong UID: denied before
-  bytes read; exact configured `fivegpn` only accepts.
-- UID reassigned/deleted between boot and connection, group membership changed,
-  missing NSS entry, supplied forged UID/PID: fail closed / ignore claims.
-- attacker precreates socket regular file/symlink/wrong inode/dir/mode; stale
-  socket; namespace/path alias; broker descriptor leak; wrong family/listener;
-  systemd fd absent/extra: broker refuses start or connection.
-- fragmented length, zero/oversized length, truncated frame, slowloris, second
-  request/trailing bytes, duplicate JSON keys, unknown field/op/version, invalid
-  UTF-8, huge string/array/deep JSON, output explosion, panic, concurrent burst
-  and queue exhaustion: bounded rejection, no lock leak or partial file.
-- TCP/IPv4/IPv6/capability bypass path not bound; AF_UNIX is the only endpoint.
+Fixed config `/etc/5gpn/mihomo/config.yaml`; fixed sibling lock reused/refactored
+from `config.yaml.5gpn-nodes.lock`; fixed backup prefix and random exclusive suffix.
+No request path arguments. All ancestors verified trusted/no symlink. Existing
+root:fivegpn 3770 directory contains daemon state: service may precreate names,
+but cannot replace root-owned entries through sticky rules; broker must use
+exclusive temps and verify **every** lock/backup/target before opening. Do not
+assume group-writable directory means every entry is trusted. Existing service-
+owned lock requires explicit quiesced root migration; never open/chown blindly.
 
-### Typed authority
+Transaction:
 
-- arbitrary path/config/root/command/flags/env/secret/listener/provider/rules/
-  hook/key or generic patch field, duplicate node names, proxy group injection,
-  reserved name, unsupported type, nested unknown key/alias/merge: reject.
-- import with path fields, certificate/key/passphrase, file-backed auth, URL or
-  provider reference, dialer-proxy, nested `proxy`, exec/plugin/hook-like values:
-  each explicitly either allowed under audited inert field policy, or rejected;
-  never silently strip or rewrite a valid property. Malicious daemon request
-  tests call broker directly, not only Web API DTO validators.
-- root parser offline: assert no DNS, connect, `openat` outside approved read
-  tree, provider goroutine, HTTP fetch, listener, executable, netlink, secret
-  echo or root-only cert read. Test public/private URLs, localhost and IP-literal
-  proxy servers, path traversal, absolute paths, symlinked cert/provider targets.
-- update/delete preserves credential and optional protocol fields; output/logs
-  redact secret; Proxies membership/reference CAS. Reject unknown references;
-  test `dialer-proxy`, group/provider membership and references across all
-  top-level paths, anchors/aliases/merged maps/duplicate keys.
-- fallback set allows only existing safe final target (exact allowed target types
-  agreed), changes only terminal MATCH, rejects missing/multiple terminal MATCH,
-  parser alias/duplicate key, and cannot replace earlier guards.
+1. Secure dirfd walk (`openat` nofollow each component), root owner/expected
+   group/mode/no unexpected ACL; target regular/single-link root:fivegpn0640,
+   bounded size, nofollow, compare inode/path before and after open/read.
+2. Acquire persistent verified root-owned nofollow single-link flock; every
+   CLI/installer/root writer uses same lock or is stopped/quiesced. Under lock
+   re-read exact bytes and CAS requested revision, never use pre-lock snapshot.
+3. Root inert AST transform + allowed delta, independent worker validation bound
+   to baseline and exact normalized-node bytes, candidate hash. Recheck revision/
+   inode/metadata and worker dialect immediately before publication.
+4. Exclusive nofollow staged backup/candidate under fixed dirfd; initial0600,
+   root ownership, final root:fivegpn0640, single-link/regular; checked writes,
+   fchown/fchmod/fsync, readback hashes/AST proof. Reserve unique backup, never
+   overwrite attacker entry. Backup root:fivegpn0640, retention proposed last 10
+   generations, byte quota 160MiB plus active candidate; cleanup only broker-
+   verified regular root-owned entries under fixed prefix, never links.
+5. Atomic same-directory rename to fixed config, directory fsync, nofollow
+   metadata/hash readback and unchanged protected controller projection.
+   Distinguish write_failed pre-publication from commit_unknown post-rename
+   fsync/readback ambiguity. No blind automatic rollback. Backups never imply
+   reload success. Preserve previous known-good revision for operator recovery.
 
-### Persistence and concurrency
+Current node revision is full SHA-256; fallback API currently uses the first
+16 SHA bytes, not the same public token format. **Preserve public formats**:
+root internally uses full hashes; fallback requests check its existing 32-hex
+baseline token under lock and return same shape, node requests use 64-hex tokens.
+Protocol labels revision kind per op; don't silently change clients. Future
+unified revision is an explicitly versioned compatibility change.
 
-- wrong original owner/group/mode/nlink/type; FIFO/device/symlink/hardlink;
-  directory symlink/replacement; lock symlink/hardlink/wrong owner; target or
-  lock inode swap between check/rename: no target modification.
-- stale SHA from daemon/root CLI/fallback/installer; two simultaneous CRUDs;
-  root CLI vs broker and updater vs broker: one CAS winner, no lost update; all
-  writers share the exact same flock contract.
-- failpoint after temp create/write/fchmod/fchown/fsync/backup publish/backup
-  fsync/recheck/rename/dir fsync/final readback: old or new file verifiable,
-  root owner/mode/nlink preserved, backup retention explained; ambiguous post-
-  rename error reports commit_unknown and retry cannot duplicate blindly.
-- config owner changed, sticky/setgid changed, write disk full/read-only, fsync
-  EIO, process kill/power loss at each point; transaction state and recovery
-  contain no path traversal or service-owned replacement.
-- web auth/CSRF/authenticated XSS escalation considered; one authorized malicious
-  daemon can only invoke typed operation restrictions, not general root methods.
+Root broker sandbox: root process, no ambient caps, `NoNewPrivileges`, minimal
+capability set proven sufficient for exact owner/mode operations; starting with
+empty bounding set may prevent changing group unless required group membership
+is configured. Do not claim root UID bypasses all DAC after dropping capabilities.
+Use primary `fivegpn` GID or narrowly required capability after testing, no broad
+CAP_DAC_OVERRIDE/CAP_CHOWN assumption. `ProtectSystem=strict`, exact RW config
+tree exception, private temp/devices/network, AF_UNIX only, hide unrelated sockets,
+home/root secrets, protect kernel/cgroups/proc, resource limits, no subprocess/
+exec from requests. Only root-binary/unit trusted admin controls service startup.
+Root helper never loads CA keys or arbitrary existing providers. Installer
+must inspect/preserve current config/unit/account state before future changes.
 
-### Runtime consistency and migration
+## 9. Save/live state, disconnect/retry/crash behavior
 
-- save succeeds + apply succeeds; save succeeds + parse/apply fails; service dies
-  between save/apply/reply; broker dies/timeout pre/post rename; candidate saved
-  but response lost; external root edit before retry. UI reports saved revision
-  separate from live; CAS prevents blind retry and stale cache.
-- broker restart, socket activation, account reconciliation, daemon upgrade/
-  rollback and lock ownership. Old broker absent/nonresponsive fails Web write
-  closed; list/preview behavior and operator error prompt are defined.
-- systemd unit `verify`, `security`, syscall/address families, mount writes,
-  capability set, process/resource limits, no network. Validate against exact
-  supported distro/systemd releases; parent-reported 259.9 is not a substitute
-  for live install test.
+Broker response has `saved_revision`, never runtime-live success. Daemon applies
+that exact saved bytes as its ordinary unprivileged process, reports separate
+`runtime_revision`/`reload_failed`. Before success, confirm readback still equals
+saved revision; a concurrent newer commit is not silently called applied.
+Existing HTTP shape may add explicit state fields; preserve node Config/fallback
+field contracts. No root reload/restart/command RPC.
 
-## Explicit outstanding decisions / independent review gates
+- Validation/CAS failure: no disk change; return conflict or validation error.
+- Durable save + runtime apply success: saved/live equal, report both.
+- Save success + apply failure: saved new/live old or unknown, report pending/
+  reload_failed; no automatic root rollback racing another writer.
+- Disconnect/timeout/broker crash pre/post rename: caller reads current revision
+  before retry. Preview candidate hash + baseline identifies already-saved
+  candidate; otherwise current revision conflict. Never resubmit blindly.
+- Rename occurred but fsync/verification failed: `commit_unknown`, old/new hashes,
+  health event and operator recovery; not "saved=false". Restart inspects
+  committed file/backup; do not replay arbitrary stale temp files.
+- Daemon crash after save: restart loads disk unprivileged; failed start remains
+  visible, known backup available to explicit root recovery. Worker crash/timeout
+  before commit fails closed and releases lock/resources.
 
-1. **Proxy node semantic allowlist and parser sandbox** are blocking. Which
-   proxy protocols and fields retain Web edit support, especially certificates,
-   SSH keys, `dialer-proxy`, provider references and protocol nested options?
-   Must preserve existing options or explicitly approve compatibility loss.
-2. **Broker shared lock integration**: is CLI/installer quiescing acceptable, or
-   can all root writer paths call one shared transaction library/lock? Installer
-   may currently replace the config outside a future broker API.
-3. **Post-save apply semantics**: keep disk saved on failed unprivileged reload,
-   show pending and manual recovery (recommended), or add an separately reviewed
-   reversible transactional runtime contract? No auto-root rollback.
-4. **Service identity**: trusted NSS exact UID policy and account reuse guarantee;
-   group-only is explicitly insufficient. socket ACLs/backlog/rate/concurrency.
-5. **Backup retention/visibility** and whether root:service 0640 exposes config
-   secrets to the already privileged web daemon (which already reads current
-   config, but this is still an explicit data policy).
-6. **Fallback group candidates**: direct + leaf + groups? Existing `isFallbackGroupAvailable`
-   is `tunnel.IsClientRouteProxy` and includes concrete nodes, not selectors.
-   Decide allowed set and validate candidate target exists in parsed static
-   proxies/current proxy map without broadening root operation.
-7. **Exact unit/mount and install/rollback policy** on supported host systemd;
-   stop/write downtime; audit log retention.
-8. Parent independent design review, security reviewer sign-off, negative test
-   evidence, and threat boundary against malicious proxy definitions. Only after
-   those gates may an implementation session be started. This document itself
-   is not implementation approval and does not establish deployment readiness.
+## 10. Upgrade negotiation, migration and rollback (future only)
 
-## Alternatives summary
+Broker+worker pin protocol, AST policy, semantic dialect/build ID. Unknown major
+version/build mismatch or worker unavailable => writes disabled with actionable
+error, never fall back to old direct writer/sudo/chown. Current UI node/fallback
+HTTP routes remain; direct persistent API writer paths replaced, not left as an
+alternate permission bypass. Local CLI shares pure core+worker+lock even as root.
 
-| Design | Preserves Web CRUD | Root file integrity | Complexity / assessment |
-|---|---:|---:|---|
-| Broaden YAML to service group / drop sticky / best-effort chown | Yes | No, root inspector/replace race lost | Reject. |
-| Run mihomo as root/add CAP_CHOWN | Yes | Root compromise blast radius; violates narrow runtime identity | Reject. |
-| Generic root command/exec/CLI server | Yes | Unbounded root authority | Reject. |
-| Immutable base + service overlay | Yes | Possible with careful immutable base | Major merge/revision/secret/rollback design; alternative if arbitrary protocols must remain. |
-| Fixed typed AF_UNIX broker + SO_PEERCRED | Yes, subject to field allowlist | Potentially, after parser side-effect audit + shared lock | Preferred design candidate; not yet proven safe or approved. |
-| Web read/preview; root-invoked CLI write | No (writes) | Yes | Safest host fallback; operator already asked to preserve CRUD, so not selected absent broker review. |
+Future operator-reviewed transaction: backup verified config/metadata and binaries;
+quiesce daemon, broker, root CLI/installer writes; establish trusted fixed accounts,
+directories, lock and systemd units without permissive window; verify sockets and
+negative auth; validate retained config via non-root worker; start daemon under
+existing unprivileged unit; enable Web writes only after staged save/live/error/
+rollback tests. Credential view unchanged for existing management auth.
 
-## References and evidence boundary
+Rollback stops broker/worker/socket and quiesces writers first. Root restores a
+specific verified root-owned known-good backup using secure atomic/fsynced save,
+checks inspector metadata/controller facts and old **unprivileged** compatibility,
+then restarts approved old daemon. Ambiguous restore keeps it stopped for operator.
+Do not revert to old root full-parse scripts on service-influenced content; if old
+scripts cannot safely consume it, rollback requires maintenance and audited
+config. Preserve evidence/backups. No `chown -R`, blanket writable YAML, root
+runtime, generic sudo bridge or silent service restart.
 
-- Local source reviewed: `5gpn/nodes/{store,import,document,persist,lock*,file_safety*,cli}.go`,
-  `5gpn/api/{nodes,fallback}.go`, `5gpn/configinspect/*`, shipped systemd
-  `5gpn-mihomo.service` and `5gpn-intercept-cert.service`.
-- Local environment has pinned `golang.org/x/sys/unix` `SO_PEERCRED`, `Ucred`
-  and `GetsockoptUcred` API. These are primitives, not proof of broker safety.
-- Local systemd 257 manuals document filesystem ListenStream ownership/mode and
-  Accept=no semantics; parent reports another host at systemd 259.9. No unit was
-  installed or run. No network search result was available/needed; no external
-  library provenance is asserted.
-- Permission observations are documented in
-  `5gpn-host-authority-routing-decision-20261220.md` and the workspace evidence
-  probes. Probe IDs substituted UID 65534, not a production account assertion.
-- The public-only DNS change at current HEAD does not alter host file authority.
-  Earlier deployment failures remain relevant and were not repaired by this ADR.
+## 11. Executable acceptance / negative test plan for independent reviewer
+
+These are future test requirements, **not tests executed by this docs change**.
+
+1. DAC/auth: temp root:service0750/socket0660 -> service connects;0700 fails;
+   root/wrongUID/sameGroup deny despite socket permission; exact serviceUID
+   succeeds; reassigned UID/NSS failure/forged JSON ID rejected. Verify actual
+   peercred for activated listener and chosen worker transport; any discrepancy
+   blocks implementation rather than bypassing auth.
+2. Transport: forged/truncated/zero/oversized length, UTF-8, duplicate JSON keys,
+   unknown controls/version/op, nested/deep YAML, huge scalar/nodes, slowloris,
+   double frame, queue/output/memory exhaustion; bounded rejection, no file change.
+3. Scope: attempt top-level secret/listener/provider/rules/TLS override inside
+   import/update; extra wrapper keys; alias/merge/tag/duplicate-key injection,
+   `name` with punctuation/newline; root AST proof rejects escaping scope. Fallback
+   groups/REJECT/GLOBAL invalid, leaf accepted; DIRECT exact agreed rule. Earlier
+   guards and MATCH suffix preserved. Existing `group` and revision lengths stable.
+4. Full edit compatibility corpus: every currently accepted static proxy type,
+   inline password/UUID/private key, file-backed cert/key runtime-readable paths,
+   WS/gRPC/xhttp/plugin nested fields, `dialer-proxy`, provider references and
+   unknown keys survive list->edit->save->list; old unchanged node subtree exact
+   tag/value equality. Authorized API still sees Config/credentials, unauthorized
+   API/logs/metrics never do. Existing prohibited virtual-network types and h2mux
+   remain prohibited. Explicit unknown-reference/dialect limitations tested.
+5. Root side effects: syscall trace root broker/inspector with canary private
+   paths, URLs, certificate/private-key/provider/plugin fields: no candidate-
+   selected open, exec, DNS/connect, adapter/provider/rule init, TLS parse.
+   Full root CLI/installer upgrade paths use worker; test previously root `-t`
+   sites and deleting an unrelated node while malicious field remains present.
+6. Worker: assert UID/GID/groups/caps/NNP before input, RO minimal mounts, no host
+   secrets/unrelated sockets/broker endpoint; no INET/NETLINK/exec/write even when
+   constructor requests them. Kill/hang/malformed verdict/hash substitution/
+   build mismatch -> no root commit. Worker isolated lifecycle and cgroup limits.
+7. References: node rename/delete against dialer-proxy/nested proxy/group/provider
+   dependencies and static rules; cycles/stale live catalog rejected without
+   fetching anything. Unknown pinned-dialect field retained, future dialect
+   mismatch blocks upgrade pending audit rather than asserting universal safety.
+8. File safety: symlink/hardlink/FIFO/device, unsafe owner/mode/group/ACL, ancestor
+   swap, service-created lock/temp/backup, sticky/setgid change, inode race;
+   reject with original untouched. Temp exclusive, final root0640/nlink1.
+9. Failpoints at lock/read/validate/temp/write/ownership/fsync/backup/rename/dir
+   fsync/readback; concurrent node/fallback/CLI/install => one CAS winner, no
+   lost update. Disk full/EROFS/EIO/SIGKILL/power loss -> old/new verified or
+   explicit commit_unknown, never fake rollback or replay stale temps.
+10. Save/apply/disconnect matrix above, old/new public revision formats, broker
+    absent -> no direct-writer fallback; exact systemd units `verify`/sandbox
+    tests on supported distro; install/rollback in disposable environment first.
+
+## 12. Review choices and bounded remaining decisions
+
+**Recommended implementable architecture:** root inert AST+secure transaction;
+independent non-root systemd worker; full node dialect/secret view preserved;
+all later root consumers moved to non-root semantic validation; fixed API and
+per-op legacy revision formats; save and live separate. No generic root executor.
+
+Required parent decisions before implementation approval:
+
+1. Authorize coordinated installer/root CLI changes **in a later implementation
+   scope** (not here). Without that, retained arbitrary proxy YAML plus later
+   root full parsing is a demonstrated trust-boundary conflict.
+2. Confirm DIRECT as an explicit intended backend correction; current source is
+   leaf-only. Never substitute groups because the field is called `group`.
+3. Accept extra isolated validator unit/process and offline/structural validation
+   when external assets/network are needed. Fully proving remote connectivity
+   offline is impossible; don't promise otherwise. Literal forked child would
+   need a separately reviewed launcher instead of this existing systemd pattern.
+4. Approve specific syntax/resource caps and backup policy after compatibility
+   fixtures; accept failing closed for cross-scope YAML aliases/merges, never
+   silent flatten/drop. No need to decide blanket bans on credentials.
+
+Reverse-channel peercred verification, full packaged root-consumer inventory,
+and isolation tests remain implementation proof gates, not new product choices.
+After independent review, a separate authorized implementation task may proceed.
+No deployment readiness or production isolation is established by this ADR.
