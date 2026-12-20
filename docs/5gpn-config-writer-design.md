@@ -542,7 +542,7 @@ These are future test requirements, **not tests executed by this docs change**.
 3. Scope: attempt top-level secret/listener/provider/rules/TLS override inside
    import/update; extra wrapper keys; alias/merge/tag/duplicate-key injection,
    `name` with punctuation/newline; root AST proof rejects escaping scope. Fallback
-   groups/REJECT/GLOBAL invalid, leaf accepted; DIRECT exact agreed rule. Earlier
+   groups/DIRECT/REJECT/GLOBAL invalid, leaf accepted. Earlier
    guards and MATCH suffix preserved. Existing `group` and revision lengths stable.
 4. Full edit compatibility corpus: every currently accepted static proxy type,
    inline password/UUID/private key, file-backed cert/key runtime-readable paths,
@@ -575,23 +575,24 @@ These are future test requirements, **not tests executed by this docs change**.
     absent -> no direct-writer fallback; exact systemd units `verify`/sandbox
     tests on supported distro; install/rollback in disposable environment first.
 
-## 12. Two human decisions; implementation gates are not open-ended design work
+## 12. Bounded implementation scope; no repeated product decision
 
 **Recommended implementable architecture:** root inert AST+secure transaction;
 independent non-root systemd worker; full node dialect/secret view preserved;
 all later root consumers moved to non-root semantic validation; fixed API and
 per-op legacy revision formats; save and live separate. No generic root executor.
 
-Only these two product/operator decisions are left open:
+The retained Web CRUD requirement necessarily includes coordinated installer/
+root-CLI safety changes in the later implementation branch. This is ordinary
+secure implementation scope, not a new user-facing product choice to repeat.
+Independent review may approve, reject or narrow the implementation plan; until
+it does, no code is authorized by this design-only lane. If that scope is not
+approved, the result is explicitly "no safe preserved Web-write deployment"
+under unchanged root consumers; do not silently remove full YAML or the
+authorized secret view.
 
-1. Authorize coordinated installer/root CLI changes **in a later implementation
-   scope** (not here). Without that, retained arbitrary proxy YAML plus later
-   root full parsing is a demonstrated trust-boundary conflict.
-   If declined, the result is explicitly "no safe preserved Web-write deployment"
-   under the unchanged root consumers; do not silently remove full YAML or the
-   authorized secret view.
-2. No fallback product decision is open in this ADR: retain the historical
-   **leaf-only** contract, reject DIRECT/selectors/groups, and keep the JSON
+No fallback product decision is open in this ADR: retain the historical
+**leaf-only** contract, reject DIRECT/selectors/groups, and keep the JSON
    `group` field. DNS DIRECT is a separate already-approved routing behavior and
    does not authorize a fallback API change.
 
