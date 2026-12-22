@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -147,6 +148,17 @@ func run() (exitCode int) {
 		}
 
 		return
+	}
+
+	// The privileged broker must never interpret the managed configuration.
+	// Runtime parsing is reserved for the dedicated unprivileged fivegpn
+	// identity; in particular, `mihomo -t` must not become a root parser.
+	if err := requireUnprivilegedConfigRuntime(os.Getuid(), os.Geteuid()); err != nil {
+		log.Errorln("%s", err.Error())
+		if testConfig {
+			fmt.Println("configuration test failed")
+		}
+		return 1
 	}
 
 	termSource := make(chan os.Signal, 1)
@@ -316,4 +328,11 @@ func run() (exitCode int) {
 		postDownReady = false
 	}
 	return runtimeExitCode(exit)
+}
+
+func requireUnprivilegedConfigRuntime(realUID, effectiveUID int) error {
+	if realUID == 0 || effectiveUID == 0 {
+		return errors.New("root configuration interpretation is disabled; run mihomo as the dedicated unprivileged runtime identity")
+	}
+	return nil
 }

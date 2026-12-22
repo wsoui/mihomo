@@ -41,6 +41,28 @@ func TestInitRegistersButDoesNotParseFlags(t *testing.T) {
 	}
 }
 
+func TestRootCannotEnterRuntimeConfigParser(t *testing.T) {
+	for _, ids := range [][2]int{{0, 0}, {0, 10001}, {10001, 0}} {
+		if err := requireUnprivilegedConfigRuntime(ids[0], ids[1]); err == nil {
+			t.Fatalf("root identity pair %v admitted to runtime configuration parsing", ids)
+		}
+	}
+	if err := requireUnprivilegedConfigRuntime(10001, 10001); err != nil {
+		t.Fatalf("unprivileged runtime identity rejected: %v", err)
+	}
+	raw, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(raw)
+	guard := strings.Index(source, "requireUnprivilegedConfigRuntime(os.Getuid(), os.Geteuid())")
+	configInit := strings.Index(source, "config.Init(C.Path.HomeDir())")
+	parse := strings.Index(source, "executor.ParseWithBytes(configBytes)")
+	if guard < 0 || configInit < 0 || parse < 0 || guard > configInit || guard > parse {
+		t.Fatal("root runtime guard does not precede config initialization and full parsing")
+	}
+}
+
 func TestRunDispatchesContainerContractBeforeRuntimeStartup(t *testing.T) {
 	previousArgs, previousStdout := os.Args, os.Stdout
 	reader, writer, err := os.Pipe()

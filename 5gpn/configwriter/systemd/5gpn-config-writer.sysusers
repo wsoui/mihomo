@@ -1,0 +1,4 @@
+# Packaging input only: existing identities MUST be reviewed/reconciled first.
+# sysusers does not validate preexisting numeric identity/authority equivalence.
+u fivegpn - "5gpn runtime" /nonexistent /usr/sbin/nologin
+u fivegpn-validator - "5gpn isolated validator" /nonexistent /usr/sbin/nologin

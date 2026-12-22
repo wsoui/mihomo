@@ -2,15 +2,13 @@ package api
 
 import (
 	"encoding/json"
-	"errors"
 	"strings"
 
 	"github.com/metacubex/chi"
 	"github.com/metacubex/chi/render"
 	"github.com/metacubex/http"
-	"github.com/metacubex/mihomo/5gpn/nodes"
-	C "github.com/metacubex/mihomo/constant"
-	"github.com/metacubex/mihomo/hub/executor"
+	"github.com/metacubex/mihomo/5gpn/configwriter"
+	"github.com/metacubex/mihomo/5gpn/nodeinput"
 )
 
 func nodesRouter() http.Handler {
@@ -28,70 +26,48 @@ type nodesImportRequest struct {
 	Revision string `json:"revision"`
 	Content  string `json:"content"`
 }
-
 type nodesDeleteRequest struct {
 	Revision string `json:"revision"`
 }
 
-func currentNodeStore() (*nodes.Store, error) {
-	return nodes.New(C.Path.Config())
-}
-
 func getNodes(w http.ResponseWriter, r *http.Request) {
-	store, err := currentNodeStore()
+	v, err := writerList(r.Context())
 	if err != nil {
-		nodesError(w, r, err)
+		writerFailure(w, r, err)
 		return
 	}
-	view, err := store.List()
-	if err != nil {
-		nodesError(w, r, err)
-		return
-	}
-	render.JSON(w, r, view)
+	render.JSON(w, r, v)
 }
-
 func previewNodes(w http.ResponseWriter, r *http.Request) {
 	var body nodesImportRequest
 	if !decodeNodesImport(w, r, &body) {
 		return
 	}
-	store, err := currentNodeStore()
+	raw, _, err := nodeinput.Normalize([]byte(body.Content), false)
 	if err != nil {
-		nodesError(w, r, err)
+		badRequest(w, r, "invalid node input")
 		return
 	}
-	preview, err := store.PreviewImport(body.Revision, []byte(body.Content))
+	preview, err := writerPreview(r.Context(), body.Revision, raw)
 	if err != nil {
-		nodesError(w, r, err)
+		writerFailure(w, r, err)
 		return
 	}
 	render.JSON(w, r, preview)
 }
-
 func importNodes(w http.ResponseWriter, r *http.Request) {
 	var body nodesImportRequest
 	if !decodeNodesImport(w, r, &body) {
 		return
 	}
-	store, err := currentNodeStore()
+	raw, names, err := nodeinput.Normalize([]byte(body.Content), false)
 	if err != nil {
-		nodesError(w, r, err)
+		badRequest(w, r, "invalid node input")
 		return
 	}
-	result, err := store.Import(body.Revision, []byte(body.Content))
-	if err != nil {
-		nodesError(w, r, err)
-		return
-	}
-	if err := applyCurrentConfig(); err != nil {
-		render.Status(r, http.StatusInternalServerError)
-		render.JSON(w, r, render.M{"message": "nodes were written, but reloading mihomo config failed: " + err.Error()})
-		return
-	}
-	render.JSON(w, r, result)
+	result, err := writerMutate(r.Context(), body.Revision, configwriter.Import{Nodes: raw})
+	finishNodeMutation(w, r, result, err, render.M{"added": names})
 }
-
 func updateNode(w http.ResponseWriter, r *http.Request) {
 	name := chi.URLParam(r, "name")
 	if strings.TrimSpace(name) == "" {
@@ -102,24 +78,14 @@ func updateNode(w http.ResponseWriter, r *http.Request) {
 	if !decodeNodesImport(w, r, &body) {
 		return
 	}
-	store, err := currentNodeStore()
-	if err != nil {
-		nodesError(w, r, err)
+	raw, names, err := nodeinput.Normalize([]byte(body.Content), true)
+	if err != nil || names[0] != name {
+		badRequest(w, r, "exactly one same-name node is required")
 		return
 	}
-	result, err := store.Update(body.Revision, name, []byte(body.Content))
-	if err != nil {
-		nodesError(w, r, err)
-		return
-	}
-	if err := applyCurrentConfig(); err != nil {
-		render.Status(r, http.StatusInternalServerError)
-		render.JSON(w, r, render.M{"message": "node was updated, but reloading mihomo config failed: " + err.Error()})
-		return
-	}
-	render.JSON(w, r, result)
+	result, err := writerMutate(r.Context(), body.Revision, configwriter.Update{Name: name, Node: raw})
+	finishNodeMutation(w, r, result, err, render.M{"updated": name})
 }
-
 func deleteNode(w http.ResponseWriter, r *http.Request) {
 	name := chi.URLParam(r, "name")
 	if strings.TrimSpace(name) == "" {
@@ -128,70 +94,45 @@ func deleteNode(w http.ResponseWriter, r *http.Request) {
 	}
 	var body nodesDeleteRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body); err != nil {
-		badRequest(w, r, "malformed request body: "+err.Error())
+		badRequest(w, r, "malformed request body")
 		return
 	}
 	if body.Revision == "" {
-		badRequest(w, r, "revision is required; read the node list first and quote what it returned")
+		badRequest(w, r, "revision is required")
 		return
 	}
-	store, err := currentNodeStore()
-	if err != nil {
-		nodesError(w, r, err)
-		return
-	}
-	result, err := store.Delete(body.Revision, name)
-	if err != nil {
-		nodesError(w, r, err)
-		return
-	}
-	if err := applyCurrentConfig(); err != nil {
-		render.Status(r, http.StatusInternalServerError)
-		render.JSON(w, r, render.M{"message": "node was deleted, but reloading mihomo config failed: " + err.Error()})
-		return
-	}
-	render.JSON(w, r, result)
+	result, err := writerMutate(r.Context(), body.Revision, configwriter.Delete{Name: name})
+	finishNodeMutation(w, r, result, err, render.M{"removed": name})
 }
-
+func finishNodeMutation(w http.ResponseWriter, r *http.Request, result configwriter.Result, err error, payload render.M) {
+	if result.Save == configwriter.Saved && err == nil {
+		view, readErr := writerList(r.Context())
+		if readErr != nil || view.Revision != result.SavedRevision {
+			for k, v := range mutationState(result) {
+				payload[k] = v
+			}
+			payload["revision"] = result.SavedRevision
+			payload["message"] = "configuration saved; exact saved node projection unavailable; runtime not attempted"
+			render.Status(r, http.StatusServiceUnavailable)
+			render.JSON(w, r, payload)
+			return
+		}
+		payload["nodes"] = view.Nodes
+	}
+	finishMutation(w, r, result, err, payload)
+}
 func decodeNodesImport(w http.ResponseWriter, r *http.Request, body *nodesImportRequest) bool {
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, nodes.MaxImportBytes+64<<10)).Decode(body); err != nil {
-		badRequest(w, r, "malformed request body: "+err.Error())
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, nodeinput.MaxImportBytes+(64<<10))).Decode(body); err != nil {
+		badRequest(w, r, "malformed request body")
 		return false
 	}
 	if body.Revision == "" {
 		badRequest(w, r, "revision is required; read the node list first and quote what it returned")
 		return false
 	}
-	if strings.TrimSpace(body.Content) == "" {
-		badRequest(w, r, "content is required")
-		return false
-	}
-	if len(body.Content) > nodes.MaxImportBytes {
-		badRequest(w, r, "content exceeds the 1 MiB import limit")
+	if strings.TrimSpace(body.Content) == "" || len(body.Content) > nodeinput.MaxImportBytes {
+		badRequest(w, r, "content is empty or exceeds the 1 MiB import limit")
 		return false
 	}
 	return true
-}
-
-func applyCurrentConfig() error {
-	cfg, err := executor.ParseWithPath(C.Path.Config())
-	if err != nil {
-		return err
-	}
-	executor.ApplyConfig(cfg, true)
-	return nil
-}
-
-func nodesError(w http.ResponseWriter, r *http.Request, err error) {
-	var conflict *nodes.RevisionConflictError
-	switch {
-	case errors.As(err, &conflict):
-		render.Status(r, http.StatusConflict)
-		render.JSON(w, r, render.M{"message": "the mihomo config changed since it was read", "revision": conflict.Current})
-	case errors.Is(err, nodes.ErrInvalidInput):
-		badRequest(w, r, err.Error())
-	default:
-		render.Status(r, http.StatusInternalServerError)
-		render.JSON(w, r, render.M{"message": err.Error()})
-	}
 }

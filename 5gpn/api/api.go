@@ -94,6 +94,7 @@ func registerControllerRoutes(r chi.Router) {
 	r.Mount("/5gpn/dns", dnsRouter())
 	r.Mount("/5gpn/fallback", fallbackRouter())
 	r.Mount("/5gpn/nodes", nodesRouter())
+	r.Mount("/5gpn/runtime", runtimeRouter())
 	r.Mount("/5gpn/bot", botRouter())
 	r.With(noStore).Get("/capabilities", func(w http.ResponseWriter, r *http.Request) {
 		render.JSON(w, r, capabilitiesResponse{

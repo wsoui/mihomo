@@ -1,0 +1,17 @@
+[Unit]
+Description=5gpn typed configuration broker socket
+
+[Socket]
+ListenStream=/run/5gpn/config-writer.sock
+SocketUser=root
+SocketGroup=fivegpn
+SocketMode=0660
+DirectoryMode=0750
+Accept=no
+FileDescriptorName=config-writer
+RemoveOnStop=no
+Backlog=16
+Service=5gpn-config-writer.service
+
+[Install]
+WantedBy=sockets.target

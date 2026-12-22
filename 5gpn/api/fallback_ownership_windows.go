@@ -2,6 +2,4 @@
 
 package api
 
-import "os"
-
-func preserveFallbackOwnership(string, os.FileInfo) {}
+// Fallback persistence is owned exclusively by the authenticated broker.

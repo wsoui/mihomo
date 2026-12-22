@@ -1,0 +1,59 @@
+# Source packaging artifact only. Deployment/semantic approval are not implied.
+[Unit]
+Description=5gpn fixed typed configuration persistence broker
+Requires=5gpn-config-writer.socket
+After=5gpn-config-writer.socket
+Wants=5gpn-config-validator.service
+Before=5gpn-config-validator.service
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=root
+Group=root
+ExecStart=/usr/libexec/5gpn-config-writer
+Sockets=5gpn-config-writer.socket
+Restart=no
+TimeoutStartSec=10
+TimeoutStopSec=35
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=yes
+# Staging code may set the fixed primary group on root-owned output only.
+CapabilityBoundingSet=CAP_CHOWN
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/etc/5gpn/mihomo /run/5gpn-config-validator
+ReadOnlyPaths=/etc/passwd /etc/group /run/5gpn /etc/5gpn/writer-release
+PrivateTmp=yes
+PrivateDevices=yes
+# SOCK_DIAG is required for exact activated UNIX socket inode admission.
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RemoveIPC=yes
+LimitCORE=0
+LimitNOFILE=128
+TasksMax=32
+MemoryMax=768M
+CPUQuota=100%
+StandardInput=null
+StandardOutput=null
+StandardError=journal
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@mount @reboot @swap @debug @module @raw-io @obsolete @keyring @aio @resources
+SystemCallFilter=~fork vfork execveat setuid setgid setresuid setresgid setreuid setregid setgroups setfsuid setfsgid capset

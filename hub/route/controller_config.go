@@ -77,8 +77,19 @@ func ApplyConfig(cfg *coreconfig.Config, force bool) error {
 }
 
 func applyHotConfig(cfg *coreconfig.Config, force bool) error {
+	return applyHotConfigWith(cfg, force, applyHotConfigLocked)
+}
+
+// applyHotConfigWith keeps the legacy PUT entry point and sequencing doubles on
+// the same route-owned fence. applyLocked must not acquire configApplyMu again.
+func applyHotConfigWith(cfg *coreconfig.Config, force bool, applyLocked func(*coreconfig.Config, bool) error) error {
 	configApplyMu.Lock()
 	defer configApplyMu.Unlock()
+	return applyLocked(cfg, force)
+}
+
+// applyHotConfigLocked requires configApplyMu to be held by the caller.
+func applyHotConfigLocked(cfg *coreconfig.Config, force bool) error {
 	managed := updater.ManagedDistribution()
 	if _, err := validateManagedNamedListenerTransition(cfg, managed, true); err != nil {
 		return err

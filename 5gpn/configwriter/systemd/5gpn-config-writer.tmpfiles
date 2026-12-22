@@ -1,0 +1,3 @@
+# Packaging template only. Deployment must substitute reviewed fixed group IDs.
+d /run/5gpn 0750 root fivegpn - -
+d /run/5gpn-config-validator 0750 root fivegpn-validator - -

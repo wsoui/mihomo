@@ -1,0 +1,61 @@
+# Packaging artifact only. Do not enable before coordinated migration/review.
+[Unit]
+Description=5gpn one-shot independent configuration validator
+After=5gpn-config-writer.service
+Requires=5gpn-config-writer.service
+PartOf=5gpn-config-writer.service
+StartLimitIntervalSec=60
+StartLimitBurst=40
+
+[Service]
+Type=exec
+User=fivegpn-validator
+Group=fivegpn-validator
+SupplementaryGroups=
+RootDirectory=/usr/lib/5gpn-validator/root
+MountAPIVFS=yes
+BindReadOnlyPaths=/run/5gpn-config-validator:/run/5gpn-config-validator
+ExecStart=/bin/5gpn-config-validator
+Restart=always
+RestartSec=2
+RuntimeMaxSec=30
+TimeoutStopSec=2
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RemoveIPC=yes
+UMask=0077
+LimitCORE=0
+LimitNOFILE=32
+TasksMax=16
+MemoryMax=384M
+CPUQuota=100%
+# Default action is fatal: a denied syscall cannot be downgraded to success.
+SystemCallFilter=@system-service
+SystemCallFilter=~@mount @reboot @swap @privileged @resources @debug @module @raw-io @obsolete @keyring @aio
+SystemCallFilter=~fork vfork execveat
+# execve is needed for systemd's initial exec; a post-exec filter is still
+# installed post-connect across Go threads before candidate input. The current
+# worker still declines every semantic approval; packaging is not sandbox proof.
+SystemCallArchitectures=native
+StandardInput=null
+StandardOutput=null
+StandardError=null

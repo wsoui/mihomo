@@ -11,6 +11,9 @@ import (
 )
 
 func TestCLIListAndDryRunReturnOneJSONValue(t *testing.T) {
+	previous := cliEUID
+	cliEUID = func() int { return 12345 }
+	t.Cleanup(func() { cliEUID = previous })
 	store, path, original := newTestStore(t, testConfig)
 	_ = store
 
@@ -38,6 +41,9 @@ func TestCLIListAndDryRunReturnOneJSONValue(t *testing.T) {
 }
 
 func TestCLIErrorIsJSONAndDoesNotEchoCredentials(t *testing.T) {
+	previous := cliEUID
+	cliEUID = func() int { return 12345 }
+	t.Cleanup(func() { cliEUID = previous })
 	_, path, original := newTestStore(t, testConfig)
 	secret := "super-secret-uuid"
 	content := "vless://" + secret + "@#Bad\n"
