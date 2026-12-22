@@ -32,13 +32,11 @@ func postSavedRuntimeApply(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, ErrRuntimeIdentity) {
 			status = http.StatusForbidden
 		}
-		if errors.Is(err, ErrRuntimeUncertain) {
-			runtime = "apply_unknown"
-		}
 		render.Status(r, status)
-		// This endpoint never saves and cannot attest a broker receipt. Before an
-		// apply failure it reports no new apply; after one it explicitly disclaims
-		// runtime/disk equality. It never emits runtime_revision on either failure.
+		// This endpoint never saves and cannot attest a broker receipt. Its failure
+		// token intentionally stays `not_applied` for companion compatibility; an
+		// uncertain broker outcome is described only by the generic message and is
+		// never retried. It never emits runtime_revision on failure.
 		render.JSON(w, r, render.M{"save": "not_attempted", "runtime": runtime, "expected_revision": request.ExpectedRevision, "message": "saved runtime revision could not be confirmed applied"})
 		return
 	}

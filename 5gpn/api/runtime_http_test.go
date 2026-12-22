@@ -56,7 +56,7 @@ func TestSavedRuntimeEndpointResponseContract(t *testing.T) {
 		{"success", nil, 200, "applied"},
 		{"identity", ErrRuntimeIdentity, 403, "not_applied"},
 		{"pre apply failure", errors.New("private secret canary"), 503, "not_applied"},
-		{"uncertain apply", errors.Join(ErrRuntimeUncertain, errors.New("private secret canary")), 503, "apply_unknown"},
+		{"uncertain apply", errors.Join(ErrRuntimeUncertain, errors.New("private secret canary")), 503, "not_applied"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			preserveWriterSeams(t)
